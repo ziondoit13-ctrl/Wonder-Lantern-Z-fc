@@ -109,6 +109,63 @@ def compare_soft(code, w, h, style, level=2, smooth=False, count=False):
     return instructions
 
 
+class HostEffects(unittest.TestCase):
+    # Whole-plane hashes from the original scalar references at 94aeca2,
+    # including padding. Also run on systems without an ARM toolchain.
+    def test_grain_all_strengths_and_tile_seams(self):
+        self.assertEqual(hashlib.sha256(grain.data_blob()).hexdigest(),
+                         '6c4a68d54ca9f53240096379555ae4fb7a6494d287c301e77dd130e2408d7958')
+        src = samples(284, 259)
+        digest = hashlib.sha256()
+        for style in (1, 2):
+            for strength in range(1, 7):
+                for preview in (False, True):
+                    out = grain.grain_plane(src, 284, 276, 259, style, strength, preview, 0x12345678)
+                    digest.update(out)
+        self.assertEqual(digest.hexdigest(), '4caf357b8ecd7079431539fda25b36127cdc194aad41c5941a5b6d1c09f0998d')
+        self.assertEqual(src, samples(284, 259))
+
+    def test_mist_all_grid_steps_and_partial_cells(self):
+        digest = hashlib.sha256()
+        for w in (48, 301, 603, 1201, 2415, 4819):
+            for style in (1, 2):
+                for level in range(3):
+                    buf = samples(w + 7, 33)
+                    soft.soft_plane(buf, w, 33, w + 7, style, level)
+                    digest.update(buf)
+        self.assertEqual(digest.hexdigest(), 'ed255fd6a36bc457f394ef813dec13fd7209f13cd5a3a9e03b32168cefee8fe8')
+
+    def test_sequential_faces_rounding_and_clipped_boxes(self):
+        digest = hashlib.sha256()
+        counts = []
+        for w, h in ((52, 35), (96, 64), (324, 181)):
+            for level in range(1, 4):
+                buf = samples(w + 12, h, True)
+                faces = [(w // 2, h // 2, w - 4, h - 2), (w // 3, h // 3, 12, 15)]
+                done, changed = skin.skin_soften_plane(buf, w, h, w + 12, level, w, h, faces)
+                self.assertEqual(done, 2)
+                counts.append(changed)
+                digest.update(buf)
+        self.assertEqual(counts, [436, 524, 628, 1501, 1717, 2132, 15134, 17519, 20745])
+        self.assertEqual(digest.hexdigest(), '2d34a6c289cf3d200d4dea9d87f060f739d5a4d9014706034335b7b01d268f1b')
+        faces = [(0, 2, 10, 12), (95, 63, 10, 12)]
+        self.assertEqual(skin.map_face_boxes(96, 64, faces, 192, 128), [(0, 10, 0, 16), (180, 192, 114, 128)])
+
+    def test_disabled_or_malformed_plane_never_partially_written(self):
+        src = samples(32, 16)
+        self.assertEqual(grain.grain_plane(src, 32, 32, 16, 0, 0, False, 0), src)
+        with self.assertRaises(ValueError):
+            grain.grain_plane(src, 32, 32, 16, 1, 0, False, 0)
+        with self.assertRaises(ValueError):
+            grain.grain_plane(src, 32, 32, 16, 1, 1, False, 0, b'')
+        for w, h, pitch in ((32, 16, 28), (32, 17, 32), (32, 16, 33)):
+            with self.assertRaises(ValueError):
+                grain.grain_plane(src, pitch, w, h, 1, 2, True, 0)
+            soft.soft_plane(src, w, h, pitch, 1, 1)
+            self.assertEqual(skin.skin_soften_plane(src, w, h, pitch, 3, w, h, [(15, 8, 18, 12)]), (0, 0))
+        self.assertEqual(src, samples(32, 16))
+
+
 class Payloads(unittest.TestCase):
     def test_payloads_and_descriptor_guards(self):
         for module in (film_grain_payload, skin_soften_payload, soft_focus_payload):

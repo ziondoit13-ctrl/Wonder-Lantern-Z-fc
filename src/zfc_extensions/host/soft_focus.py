@@ -169,10 +169,14 @@ def soft_row(row, width, rv, xt, gw, mode, k, lb):
 
 
 def soft_plane(luma, width, height, pitch, style, level):
-    """Apply Soft Focus to a luma plane in place (bit-exact with modules/soft_focus)."""
-    if style not in (STYLE_WHITE, STYLE_BLACK) or not (0 <= level <= 2):
+    """Apply Soft Focus in place. Keep the scalar helpers above as a pixel reference."""
+    import numpy as np
+
+    if style not in STRENGTH_K or not 0 <= level <= 2:
         return
-    if width == 0 or height == 0 or width > SOFT_W_MAX:
+    if width <= 0 or height <= 0 or width > SOFT_W_MAX or pitch < width:
+        return
+    if len(luma) < (height - 1) * pitch + width:
         return
     lb, passes, step, n = soft_plan(width)
     cell = 1 << lb
@@ -181,25 +185,49 @@ def soft_plane(luma, width, height, pitch, style, level):
     if gw > SOFT_SIDE_MAX or gh > SOFT_SIDE_MAX or gw * gh > SOFT_GRID_MAX:
         return
     k = STRENGTH_K[style][level]
-    black = 1 if style == STYLE_BLACK else 0
+    pixels = np.ndarray((height, width), np.uint8, buffer=luma, strides=(pitch, 1))
 
-    acc = [0] * gw
-    grid = [0] * (gw * gh)
-    for gy in range(gh):
-        for j in range(n):
-            y = (gy << lb) + (step >> 1) + j * step
-            if y >= height:
-                y = height - 1
-            row = luma[y * pitch:y * pitch + width]
-            soft_acc(acc, row, width, lb, step, n, black)
-        grow = soft_cell(acc, gw, n)
-        grid[gy * gw:(gy + 1) * gw] = grow
+    def samples(count, limit):
+        coords = np.arange(count)[:, None] * cell + (step >> 1) + np.arange(n) * step
+        return np.minimum(coords, limit - 1).ravel()
 
-    soft_blur(grid, gw, gh, passes)
-    xt = [soft_coord(x, lb, gw) for x in range(width)]
+    # Keep the highlight threshold ahead of averaging, including repeated edge samples.
+    values = pixels[np.ix_(samples(gh, height), samples(gw, width))].astype(np.int32)
+    if style == STYLE_BLACK:
+        values = np.clip(((values - SOFT_T_HI) * 826) >> 8, 0, 255)
+        if not values.any():
+            return
+    total = values.reshape(gh, n, gw, n).sum(axis=(1, 3), dtype=np.int32)
+    grid = (total << 4) // (n * n)
+    del values
+    # The order of the passes and the rounding after each axis are significant.
+    for _ in range(passes):
+        pad = np.pad(grid, ((0, 0), (1, 1)), mode='edge')
+        grid = (pad[:, :-2] + 2 * grid + pad[:, 2:] + 2) >> 2
+    for _ in range(passes):
+        pad = np.pad(grid, ((1, 1), (0, 0)), mode='edge')
+        grid = (pad[:-2] + 2 * grid + pad[2:] + 2) >> 2
 
-    for y in range(height):
-        rv = soft_rowv(grid, gw, gh, lb, y)
-        row = bytearray(luma[y * pitch:y * pitch + width])
-        soft_row(row, width, rv, xt, gw, style, k, lb)
-        luma[y * pitch:y * pitch + width] = row
+    def coords(count, limit):
+        pos = (((2 * np.arange(count, dtype=np.int32) + 1) << 7) >> lb) - 128
+        pos = np.clip(pos, 0, (limit - 1) << 8)
+        lo = pos >> 8
+        return lo, np.minimum(lo + 1, limit - 1), pos & 255
+
+    x0, x1, fx = coords(width, gw)
+    # At a cell width of two, soft_row starts its first two-pixel run
+    # at the clamped coordinate 0 and advances by half a cell.
+    if lb == 1:
+        fx[1] = 128
+    y0, y1, fy = coords(height, gh)
+    for start in range(0, height, 32):
+        rows = slice(start, start + 32)
+        f = fy[rows, None]
+        rv = (grid[y0[rows]] * (256 - f) + grid[y1[rows]] * f) >> 8
+        g = (rv[:, x0] * (256 - fx) + rv[:, x1] * fx + 128) >> 8
+        y = pixels[rows].astype(np.int32)
+        if style == STYLE_WHITE:
+            y += (k * (g - 16 * y) + 2048) >> 12
+        else:
+            y += (k * g * (255 - y)) >> 20
+        pixels[rows] = np.clip(y, 0, 255)

@@ -86,127 +86,64 @@ def f5_region(luma, base, pitch, w, h, ell, passes, thr, k):
     if passes < 1 or passes > 3 or f5_scratch_bytes(w, passes) > F5_SCRATCH:
         return 0
 
-    sw = (w + 3) >> 2
-    sh = (h + 3) >> 2
+    if base < 0 or pitch < w or base + (h - 1) * pitch + w > len(luma):
+        return 0
+    import numpy as np
 
-    # 4x4 block means
-    orig = []
-    for j in range(sh):
-        y0 = j << 2
-        row = [0] * sw
-        for bx in range(sw):
-            total = 0
-            for dy in range(4):
-                yy = y0 + dy if y0 + dy < h else h - 1
-                off = base + yy * pitch + (bx << 2)
-                total += luma[off] + luma[off + 1] + luma[off + 2] + luma[off + 3]
-            row[bx] = (total + 8) >> 4
-        orig.append(row)
-
-    # Multi-pass 4-neighbour edge-preserving smoothing
+    plane = np.ndarray((h, w), np.uint8, buffer=luma, offset=base, strides=(pitch, 1))
+    raw = plane.astype(np.int32)
+    # Replicate the last row when a 4x4 cell extends below the face region.
+    sh, sw = (h + 3) >> 2, w >> 2
+    padded = np.pad(raw, ((0, (-h) % 4), (0, 0)), mode='edge')
+    total = padded.reshape(sh, 4, sw, 4).sum(axis=(1, 3), dtype=np.int32)
+    orig = (total + 8) >> 4
     cur = orig
     for _ in range(passes):
-        nxt = []
-        for j in range(sh):
-            top = cur[j - 1 if j > 0 else 0]
-            mid = cur[j]
-            bot = cur[j + 1 if j + 1 < sh else sh - 1]
-            out = [0] * sw
-            for x in range(sw):
-                m = mid[x]
-                acc = 0
-                left = mid[x - 1] if x > 0 else mid[0]
-                right = mid[x + 1] if x + 1 < sw else mid[sw - 1]
-                for nb in (top[x], bot[x], left, right):
-                    d = nb - m
-                    if -thr <= d <= thr:
-                        acc += d
-                out[x] = m + ((acc + 2) >> 2) if acc >= 0 else m - ((2 - acc) >> 2)
-            nxt.append(out)
-        cur = nxt
+        pad = np.pad(cur, 1, mode='edge')
+        acc = np.zeros_like(cur)
+        for nb in (pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]):
+            diff = nb - cur
+            acc += np.where(np.abs(diff) <= thr, diff, 0)
+        cur = cur + np.sign(acc) * ((np.abs(acc) + 2) >> 2)
+    delta = cur - orig
 
-    delta = [[cur[j][x] - orig[j][x] for x in range(sw)] for j in range(sh)]
+    # Only interior pixels are candidates. Each forward difference is used
+    # by up to nine of them, so compute it just once on the original pixels.
+    x0, x1 = max(1, ell['x0']), min(w - 1, ell['x1'])
+    y0, y1 = max(1, ell['y0']), min(h - 1, ell['y1'])
+    if x1 <= x0 or y1 <= y0 or not delta.any():
+        return 0
+    grad = np.maximum(np.abs(np.diff(raw, axis=0, append=raw[-1:])),
+                      np.abs(np.diff(raw, axis=1, append=raw[:, -1:])))
+    horiz = np.maximum(np.maximum(grad[:, :-2], grad[:, 1:-1]), grad[:, 2:])
+    edge = np.maximum(np.maximum(horiz[:-2], horiz[1:-1]), horiz[2:])
+    gate = np.clip(44 - edge[y0-1:y1-1, x0-1:x1-1], 0, 24)
+    if not gate.any():
+        return 0
 
-    # Snapshot original region rows (the streaming C code guarantees no row is read after overwrite)
-    raw = [bytes(luma[base + y * pitch:base + y * pitch + w]) for y in range(h)]
+    xs, ys = np.arange(x0, x1, dtype=np.int32), np.arange(y0, y1, dtype=np.int32)
+    u = (ell['u0'] + (xs - ell['x0']) * ell['s']) >> 12
+    v = (ell['v0'] + (ys - ell['y0']) * ell['t']) >> 12
+    r2 = (u * u + (v * v)[:, None]) >> 12
+    alpha = np.clip(((4096 - r2) * 8000) >> 16, 0, 255)
+    op = _div24(alpha * gate + 12)
 
-    changed = 0
-    for r in range(h):
-        v_pos = 2 * r + 1 - F5_BLOCK + 8
-        j = (v_pos >> 3) - 1
-        fy = v_pos & 7
-        a = delta[j if j > 0 else 0]
-        b = delta[j + 1 if j + 1 < sh else sh - 1]
+    def coords(index, limit):
+        q = 2 * index + 1 - F5_BLOCK + 8
+        base = (q >> 3) - 1
+        return np.maximum(base, 0), np.minimum(base + 1, limit - 1), q & 7
 
-        rows4 = [raw[max(0, min(h - 1, r - 1 + i))] for i in range(4)]
-
-        # Feathered ellipse weight for row r
-        alpha = [0] * w
-        any_alpha = False
-        if 0 < r < h - 1 and ell['y0'] <= r < ell['y1']:
-            v_ell = (ell['v0'] + (r - ell['y0']) * ell['t']) >> 12
-            for x in range(ell['x0'], ell['x1']):
-                if x <= 0 or x + 1 >= w:
-                    continue
-                u_ell = (ell['u0'] + (x - ell['x0']) * ell['s']) >> 12
-                r2 = (u_ell * u_ell + v_ell * v_ell) >> 12
-                if r2 < 4096:
-                    al = ((4096 - r2) * 8000) >> 16
-                    if al > 255:
-                        al = 255
-                    if al:
-                        alpha[x] = al
-                        any_alpha = True
-        if not any_alpha:
-            continue
-
-        # 3-pair gradient window
-        grads = []
-        for pair in range(3):
-            uu = rows4[pair]
-            vv = rows4[pair + 1]
-            g = [0] * w
-            for x in range(w):
-                d = abs(vv[x] - uu[x])
-                n_val = abs(uu[x + 1] - uu[x]) if x + 1 < w else 0
-                g[x] = d if d > n_val else n_val
-            grads.append(g)
-
-        cur_row = rows4[1]
-        dst = base + r * pitch
-        for x in range(w):
-            al = alpha[x]
-            if not al:
-                continue
-            edge = 0
-            for g in grads:
-                m = g[x]
-                if x > 0 and g[x - 1] > m:
-                    m = g[x - 1]
-                if x + 1 < w and g[x + 1] > m:
-                    m = g[x + 1]
-                if m > edge:
-                    edge = m
-            gate = max(0, min(24, 44 - edge))
-            op = _div24(al * gate + 12)
-            q = 2 * x + 1 - F5_BLOCK + 8
-            bx = (q >> 3) - 1
-            fx = q & 7
-            lft = max(0, min(sw - 1, bx))
-            rgt = max(0, min(sw - 1, bx + 1))
-            ha = a[lft] * (8 - fx) + a[rgt] * fx
-            hb = b[lft] * (8 - fx) + b[rgt] * fx
-            lin = ha * (8 - fy) + hb * fy
-            res = (lin + 32) >> 6 if lin >= 0 else -((32 - lin) >> 6)
-            mag = abs(res)
-            adj = (mag * op * k + 32768) >> 16
-            if res < 0:
-                adj = -adj
-            out = max(0, min(255, cur_row[x] + adj))
-            if out != cur_row[x]:
-                luma[dst + x] = out
-                changed += 1
-    return changed
+    left, right, fx = coords(xs, sw)
+    top, bottom, fy = coords(ys, sh)
+    horizontal = delta[:, left] * (8 - fx) + delta[:, right] * fx
+    lin = horizontal[top] * (8 - fy[:, None]) + horizontal[bottom] * fy[:, None]
+    # Both signed interpolation and the strength adjustment round away from zero.
+    mag = (np.abs(lin) + 32) >> 6
+    adj = np.sign(lin) * ((mag * op * k + 32768) >> 16)
+    region = raw[y0:y1, x0:x1]
+    out = np.clip(region + adj, 0, 255)
+    plane[y0:y1, x0:x1] = out
+    return int(np.count_nonzero(out != region))
 
 
 def map_face_boxes(gw, gh, faces, width, height):
@@ -219,10 +156,10 @@ def map_face_boxes(gw, gh, faces, width, height):
     for cx, cy, fw, fh in faces[:F5_MAX_FACES]:
         if fw <= 0 or fh <= 0 or cx < 0 or cy < 0 or cx >= gw or cy >= gh:
             continue
-        x0 = max(0, cx - (fw >> 1))
-        y0 = max(0, cy - (fh >> 1))
-        x1 = min(gw, x0 + fw)
-        y1 = min(gh, y0 + fh)
+        # Clip both ends independently, as in map_boxes in the C payload.
+        left, top = cx - (fw >> 1), cy - (fh >> 1)
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(gw, left + fw), min(gh, top + fh)
         ix0 = (x0 * width) // gw
         ix1 = min(width, (x1 * width + gw - 1) // gw)
         iy0 = (y0 * height) // gh
@@ -235,7 +172,9 @@ def map_face_boxes(gw, gh, faces, width, height):
 
 def skin_soften_plane(luma, width, height, pitch, level, gw, gh, faces):
     """Apply F5 skin softening to all detected human faces on a luma plane."""
-    if level not in LEVEL_PARAMS:
+    if level not in LEVEL_PARAMS or width <= 0 or height <= 0 or pitch < width or (pitch & 3):
+        return 0, 0
+    if len(luma) < (height - 1) * pitch + width:
         return 0, 0
     passes, thr, k = LEVEL_PARAMS[level]
     boxes = map_face_boxes(gw, gh, faces, width, height)

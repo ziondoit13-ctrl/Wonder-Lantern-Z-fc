@@ -32,14 +32,46 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def measure_effects(repeat):
+    from zfc_extensions.host import film_grain as grain, soft_focus as soft, skin_soften as skin
+
+    w, h = 1920, 1080
+    rng = random.Random(181)
+    src = rng.randbytes(w * h)
+    grain_data = grain.data_blob()
+    measure('Grain 1920x1080', repeat,
+            lambda: grain.grain_plane(src, w, w, h, 2, 6, False, 181, grain_data), sha)
+
+    def mist():
+        out = bytearray(src)
+        soft.soft_plane(out, w, h, w, soft.STYLE_WHITE, 2)
+        return out
+
+    measure('Soft 1920x1080', repeat, mist, sha)
+    # A low-contrast region with occasional hard edges.
+    face = src.translate(bytes([0, 255] + [100 + i % 21 for i in range(254)]))
+
+    def portrait():
+        out = bytearray(face)
+        done, changed = skin.skin_soften_plane(out, w, h, w, 3, w, h, [(960, 540, 480, 540)])
+        if done != 1 or not changed:
+            raise RuntimeError('Skin effect skipped')
+        return out
+
+    measure('F5 face 480x540', repeat, portrait, sha)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--preview', action='store_true', help='also time the MP01 + HS01 fit')
+    parser.add_argument('--effects', action='store_true', help='also time film grain, soft focus and skin softening')
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error('--repeat must be positive')
     print(f'Python {sys.version.split()[0]} / NumPy {np.__version__} / median of {args.repeat}')
+    if args.effects:
+        measure_effects(args.repeat)
     rng = random.Random(181)
     original = rng.randbytes(STOCK_SIZE - 2)
     modified = bytearray(original)

@@ -1,5 +1,4 @@
 """Host reference for the film grain added to the JPEG encoder input (Wonder Lantern Z5 FILM A52, MIT)."""
-import struct
 
 STYLE_OFF, STYLE_FUJI400, STYLE_HP5 = range(3)
 STYLES = ('OFF', 'FUJI400', 'HP5')
@@ -30,29 +29,23 @@ def hash32(value):
     return value ^ (value >> 16)
 
 
-def _white(row, x):
-    r = hash32((row << 8) | (x & 255))
-    return (r & 255) - ((r >> 8) & 255)
-
-
 def field(style):
+    """Build a periodic 256x256 field using the same unsigned mixer as the payload."""
+    import numpy as np
+
     k1, k2, k3, scale = FILTERS[style]
-    tmp = []
-    for y in range(EDGE):
-        w = [_white(y, x) for x in range(EDGE)]
-        for x in range(EDGE):
-            n = (64 * w[x] + k1 * (w[x - 1] + w[(x + 1) & 255]) + k2 * (w[x - 2] + w[(x + 2) & 255])
-                 + k3 * (w[x - 3] + w[(x + 3) & 255]))
-            tmp.append((n + 32) >> 6)
-    out = bytearray(FIELD_BYTES)
-    for y in range(EDGE):
-        rows = [tmp[((y + d) & 255) << 8:(((y + d) & 255) << 8) + EDGE] for d in (0, -1, 1, -2, 2, -3, 3)]
-        for x in range(EDGE):
-            n = (64 * rows[0][x] + k1 * (rows[1][x] + rows[2][x]) + k2 * (rows[3][x] + rows[4][x])
-                 + k3 * (rows[5][x] + rows[6][x]))
-            level = (n * scale + 8192) >> 14
-            out[(y << 8) | x] = max(-31, min(31, level)) + 32
-    return bytes(out)
+    hashes = hash32(np.arange(FIELD_BYTES, dtype=np.uint32))
+    white = (hashes & 255).astype(np.int32) - ((hashes >> 8) & 255).astype(np.int32)
+
+    def filtered(pixels, axis):
+        result = pixels * 64
+        for distance, k in enumerate((k1, k2, k3), 1):
+            result += k * (np.roll(pixels, distance, axis) + np.roll(pixels, -distance, axis))
+        return result
+
+    horizontal = (filtered(white.reshape(EDGE, EDGE), 1) + 32) >> 6
+    levels = (filtered(horizontal, 0) * scale + 8192) >> 14
+    return (np.clip(levels, -31, 31) + 32).astype(np.uint8).tobytes()
 
 
 def steps(style, strength, preview):
@@ -115,22 +108,37 @@ def phase(seed, y, x_word):
 
 
 def grain_plane(plane, stride, width, height, style, strength, preview, seed, data=None):
-    data = data or data_blob()
-    tiles = data[field_offset(style):field_offset(style) + FIELD_BYTES]
-    table = data[lut_offset(style, strength, preview):lut_offset(style, strength, preview) + LUT_BYTES]
+    """Return a grained copy, preserving row padding and the original plane."""
+    import numpy as np
+
+    if style == STYLE_OFF:
+        return bytes(plane)
+    if style not in FILTERS or not 1 <= strength <= STRENGTHS:
+        raise ValueError('invalid grain style or strength')
+    if width <= 0 or width % 4 or height <= 0 or stride < width or len(plane) < (height - 1) * stride + width:
+        raise ValueError('invalid film grain plane')
+    if data is None:
+        data = data_blob()
+    if len(data) != DATA_BYTES:
+        raise ValueError('invalid film grain data length')
+    tiles = np.frombuffer(data, np.uint8, FIELD_BYTES, field_offset(style)).reshape(EDGE, 64, 4)
+    table = np.frombuffer(data, np.uint8, LUT_BYTES, lut_offset(style, strength, preview))
     out = bytearray(plane)
     words = width // 4
-    seed |= 1
-    for y in range(height):
-        base = y * stride
-        row = None
-        offset = 0
-        for x in range(words):
-            if not x & 63:
-                p = phase(seed, y, x)
-                row = ((y + (p >> 8)) & 255) << 8
-                offset = p & 56
-            noise = struct.unpack_from('<I', tiles, row + 4 * ((x + offset) & 63))[0]
-            v = struct.unpack_from('<I', out, base + 4 * x)[0]
-            struct.pack_into('<I', out, base + 4 * x, grain_word(v, noise, table))
+    pixels = np.ndarray((height, words, 4), np.uint8, buffer=out, strides=(stride, 4, 1))
+    x = np.arange(words, dtype=np.int32)
+    # Each 256x256 tile shares a phase. Only materialize 64 rows of noise at a time.
+    for page in range(0, height, EDGE):
+        phases = np.array([phase(seed | 1, page, col) for col in range(0, words, 64)], np.uint32)
+        offsets = phases[x >> 6]
+        tx = (x + (offsets & 56).astype(np.int32)) & 63
+        shift = ((offsets >> 8) & 255).astype(np.int32)
+        for start in range(page, min(height, page + EDGE), 64):
+            stop = min(height, start + 64)
+            ty = (np.arange(start, stop, dtype=np.int32)[:, None] + shift) & 255
+            noise = tiles[ty, tx].astype(np.int32) - 32
+            block = pixels[start:stop]
+            step = table[block.sum(axis=2, dtype=np.uint16)]
+            delta = (noise * step[:, :, None] + 8) >> 4
+            block[:] = np.clip(block + delta, 0, 255)
     return bytes(out)
