@@ -517,6 +517,18 @@ def _reg(r):
     return {'r12': 12, 'lr': 14}.get(r) if r in ('r12', 'lr') else int(r[1:])
 
 
+def _uxtab(rd, rn, rm, rotate=0):
+    """Add a selected luma byte to a chroma base with its low byte clear.
+
+    Keystone 0.9.2 rejects the Thumb-2 UXTAB mnemonic, as for UXTAB16.
+    """
+    if rotate not in (0, 8, 16, 24):
+        raise ValueError('UXTAB rotation must be a multiple of 8 below 32')
+    hw1 = 0xFA50 | _reg(rn)
+    hw2 = 0xF080 | _reg(rd) << 8 | (rotate // 8) << 4 | _reg(rm)
+    return f'.hword {hw1:#06x};.hword {hw2:#06x};'
+
+
 def _uxtab16(rd, rn, rm, ror8=False):
     """UXTAB16 rd, rn, rm[, ROR #8] (rn=None: UXTB16) as raw Thumb-2."""
     hw1 = 0xFA30 | (15 if rn is None else _reg(rn))
@@ -524,14 +536,22 @@ def _uxtab16(rd, rn, rm, ror8=False):
     return f'.hword {hw1:#06x};.hword {hw2:#06x};'
 
 
-def _pkhbt_lsl8(rd, rn, rm):
-    """PKHBT rd, rn, rm, LSL #8 (rd = rn[15:0] | (rm << 8)[31:16]) as raw Thumb-2."""
-    return f'.hword {0xEAC0 | _reg(rn):#06x};.hword {0x2000 | _reg(rd) << 8 | _reg(rm):#06x};'
+def _pkhbt(rd, rn, rm, lsl8=False):
+    """PKHBT rd, rn, rm[, LSL #8] as raw Thumb-2."""
+    hw2 = (0x2000 if lsl8 else 0) | _reg(rd) << 8 | _reg(rm)
+    return f'.hword {0xEAC0 | _reg(rn):#06x};.hword {hw2:#06x};'
 
 
-def _half(dst, a, b):
-    """dst = (a + b + 1) >> 1 per byte (SWAR); clobbers r12. dst may be a or b."""
-    return f'eor r12,{a},{b};bic r12,r12,#0x01010101;orr {dst},{a},{b};sub {dst},{dst},r12,lsr #1;'
+def _half(dst, a, b, twice=False):
+    """Per byte, floor((a - (255 - b)) / 2) = ceil((a + b) / 2) - 128.
+
+    UHSUB8 keeps the low eight bits. Toggle the high bit to remove the bias.
+    A second average with b can reuse the complement still in r12.
+    """
+    avg = f'uhsub8 {dst},{a},r12;eor {dst},{dst},#0x80808080;'
+    if twice:
+        avg += f'uhsub8 {dst},{dst},r12;eor {dst},{dst},#0x80808080;'
+    return f'mvn r12,{b};' + avg
 
 
 def _blend_asm():
@@ -539,8 +559,8 @@ def _blend_asm():
     o, lut = ('r4', 'r5', 'r6', 'r7'), ('r8', 'r9', 'r10', 'r11')
     body = {
         2: ''.join(_half(l, a, l) for a, l in zip(o, lut)),
-        1: ''.join(_half('lr', a, l) + _half(l, l, 'lr') for a, l in zip(o, lut)),
-        3: ''.join(_half(l, a, l) + _half(l, a, l) for a, l in zip(o, lut)),
+        1: ''.join(_half(l, a, l, twice=True) for a, l in zip(o, lut)),
+        3: ''.join(_half(l, l, a, twice=True) for a, l in zip(o, lut)),
     }
     loops = ''.join(
         f'pbw_s{k}:movs r3,#2;'
@@ -549,10 +569,10 @@ def _blend_asm():
         for k in (2, 1, 3))
     return (
         'plut_blend_word:'
-        'eor r3,r0,r1;bic r3,r3,#0x01010101;orr r12,r0,r1;sub r3,r12,r3,lsr #1;'
+        + _half('r3', 'r0', 'r1') +
         'cmp r2,#2;beq pbw_50;'
         'cmp r2,#1;it eq;moveq r0,r1;'
-        'eor r12,r0,r3;bic r12,r12,#0x01010101;orr r0,r0,r3;sub r0,r0,r12,lsr #1;bx lr;'
+        + _half('r0', 'r0', 'r3') + 'bx lr;'
         'pbw_50:mov r0,r3;bx lr;'
         'plut_blend_wb32:push {r4-r11,lr};'
         'cmp r2,#2;beq pbw_s2;cmp r2,#1;beq pbw_s1;b pbw_s3;'
@@ -565,7 +585,7 @@ def _apply_nv16_src():
 
     Uses 32-byte (8-word) LDMIA/STMIA bursts into an L1-cached stack buffer,
     2-quad (8-pixel) lookahead PLD prefetch to hide 64 MiB DRAM lookup latency,
-    and bit-exact SWAR rounded chroma averaging: (a|b) - ((a^b)>>1) == (a+b+1)>>1.
+    and exact rounded chroma averaging using UHSUB8 (see _half).
     Plane cache maintenance is batched in _hook_asm via plut_cache_range.
     """
     # Stack layout (104 bytes):
@@ -597,27 +617,28 @@ def _apply_nv16_src():
         # Prime quad 1 (at +4) before entering the 8-quad loop.
         'ldr r0,[r6,#4];ldr r1,[r7,#4];'
         'uxth r2,r1;lsls r2,r2,#8;lsrs r3,r1,#16;lsls r3,r3,#8;'
-        'uxtb r12,r0;orr r12,r2,r12;pld [r8,r12,lsl #2];'
-        'ubfx r12,r0,#16,#8;orr r12,r3,r12;pld [r8,r12,lsl #2];'
+        + _uxtab('r12', 'r2', 'r0') + 'pld [r8,r12,lsl #2];'
+        + _uxtab('r12', 'r3', 'r0', 16) + 'pld [r8,r12,lsl #2];'
         'movs r11,#8;'
         'nv16_bquad:cmp r11,#2;bls nv16_nopfd;'
         # 2-quad lookahead prefetch (quad k+2 at +8), one PLD per pixel pair.
         'ldr r0,[r6,#8];ldr r1,[r7,#8];'
         'uxth r2,r1;lsls r2,r2,#8;lsrs r3,r1,#16;lsls r3,r3,#8;'
-        'uxtb r12,r0;orr r12,r2,r12;pld [r8,r12,lsl #2];'
-        'ubfx r12,r0,#16,#8;orr r12,r3,r12;pld [r8,r12,lsl #2];'
+        + _uxtab('r12', 'r2', 'r0') + 'pld [r8,r12,lsl #2];'
+        + _uxtab('r12', 'r3', 'r0', 16) + 'pld [r8,r12,lsl #2];'
         'nv16_nopfd:ldr r0,[r6];ldr r1,[r7];'
         # idx0 = (cr0<<16)|(cb0<<8), idx1 = (cr1<<16)|(cb1<<8)
         'uxth r2,r1;lsls r2,r2,#8;lsrs r3,r1,#16;lsls r3,r3,#8;'
         # Branch-free: all four lookups issued back to back (a0 r9, a1 r10, b0 r1, b1 r12).
-        'uxtb r9,r0;orr r9,r2,r9;ubfx r10,r0,#8,#8;orr r10,r2,r10;'
-        'ubfx r1,r0,#16,#8;orr r1,r3,r1;lsrs r12,r0,#24;orr r12,r3,r12;'
+        + _uxtab('r9', 'r2', 'r0') + _uxtab('r10', 'r2', 'r0', 8)
+        + _uxtab('r1', 'r3', 'r0', 16) + _uxtab('r12', 'r3', 'r0', 24) +
         'ldr r9,[r8,r9,lsl #2];ldr r10,[r8,r10,lsl #2];ldr r1,[r8,r1,lsl #2];ldr r12,[r8,r12,lsl #2];'
         # Y bytes -> one word; exact SWAR rounded UV per pair -> one word (PKHBT packs the halves).
         'uxtb r0,r9;bfi r0,r10,#8,#8;bfi r0,r1,#16,#8;bfi r0,r12,#24,#8;str r0,[r6],#4;'
-        'eor r2,r9,r10;bic r2,r2,#0x01010101;orr r3,r9,r10;sub r2,r3,r2,lsr #1;'
-        'eor r3,r1,r12;bic r3,r3,#0x01010101;orr r9,r1,r12;sub r3,r9,r3,lsr #1;'
-        'lsrs r2,r2,#8;' + _pkhbt_lsl8('r2', 'r2', 'r3') + 'str r2,[r7],#4;'
+        # Correct both UHSUB8 biases together after packing the two chroma pairs.
+        'mvn r2,r9;mvn r3,r1;uhsub8 r2,r10,r2;uhsub8 r3,r12,r3;'
+        'lsrs r2,r2,#8;' + _pkhbt('r2', 'r2', 'r3', lsl8=True) +
+        'eor r2,r2,#0x80808080;str r2,[r7],#4;'
         'subs r11,#1;bne nv16_bquad;'
         'ldr r2,[sp,#96];cbz r2,nv16_wb;'
         'mov r0,r4;add r1,sp,#32;bl plut_blend_wb32;mov r4,r0;'
@@ -636,7 +657,7 @@ def _apply_nv16_src():
         'cmp r0,r1;beq nv16_same;'
         'orr r11,r2,r1;ldr r11,[r8,r11,lsl #2];b nv16_store;'
         'nv16_same:mov r11,r10;'
-        'nv16_store:eor r0,r10,r11;bic r0,r0,#0x01010101;orr r1,r10,r11;sub r0,r1,r0,lsr #1;'
+        'nv16_store:' + _half('r0', 'r10', 'r11') +
         'uxtb r1,r10;uxtb r2,r11;orr r1,r1,r2,lsl #8;'
         'ubfx r0,r0,#8,#16;orr r1,r1,r0,lsl #16;'
         'ldr r2,[sp,#96];cbz r2,nv16_twb;'
@@ -658,7 +679,7 @@ def _apply_nv12_src():
     """plut_apply_nv12(r0=desc_block{yb,cb,w,h,ys,cs,table,cached}).
 
     Uses 32-byte LDMIA/STMIA bursts for Y0, Y1, and UV into L1-cached stack buffers
-    with 2-pair lookahead PLD prefetch and same-Y lookup reuse (0 LSB exact).
+    with 2-pair lookahead PLD prefetch and rounded 2x2 chroma averaging.
     Plane cache maintenance is batched in _hook_asm via plut_cache_range.
     """
     # Stack layout (136 bytes):
@@ -693,8 +714,8 @@ def _apply_nv12_src():
         'nv12_nopfd:ldrh r2,[r7,#0];lsls r2,r2,#8;'
         # Branch-free 2x2 block: y00 r9, y01 r10, y10 r0, y11 r1, four lookups back to back.
         'ldrh r0,[r6,#0];ldrh r1,[r6,#32];'
-        'uxtb r9,r0;orr r9,r2,r9;lsrs r10,r0,#8;orr r10,r2,r10;'
-        'uxtb r0,r1;orr r0,r2,r0;lsrs r1,r1,#8;orr r1,r2,r1;'
+        + _uxtab('r9', 'r2', 'r0') + _uxtab('r10', 'r2', 'r0', 8)
+        + _uxtab('r0', 'r2', 'r1') + _uxtab('r1', 'r2', 'r1', 8) +
         'ldr r9,[r8,r9,lsl #2];ldr r10,[r8,r10,lsl #2];ldr r0,[r8,r0,lsl #2];ldr r1,[r8,r1,lsl #2];'
         'uxtb r3,r9;bfi r3,r10,#8,#8;strh r3,[r6,#0];'
         'uxtb r3,r0;bfi r3,r1,#8,#8;strh r3,[r6,#32];'
@@ -702,8 +723,10 @@ def _apply_nv12_src():
         + _uxtab16('r3', 'r3', 'r0', True) + _uxtab16('r3', 'r3', 'r1', True)
         + _uxtab16('r12', None, 'r9') + _uxtab16('r12', 'r12', 'r10')
         + _uxtab16('r12', 'r12', 'r0') + _uxtab16('r12', 'r12', 'r1') +
-        'uxth r3,r3;adds r3,#2;lsrs r3,r3,#2;lsr r12,r12,#16;add r12,r12,#2;lsr r12,r12,#2;'
-        'orr r3,r3,r12,lsl #8;strh r3,[r7],#2;adds r6,#2;'
+        # Cb and Cr sums fit in two ten-bit fields. Round both in one add.
+        _pkhbt('r3', 'r3', 'r12') +
+        'add r3,r3,#0x20002;ubfx r12,r3,#18,#8;lsrs r3,#2;bfi r3,r12,#8,#8;'
+        'strh r3,[r7],#2;adds r6,#2;'
         'subs r11,#1;bne nv12_bpair;'
         'ldr r2,[sp,#36];cbz r2,nv12_wb;'
         'mov r0,r4;add r1,sp,#40;bl plut_blend_wb32;mov r4,r0;'
@@ -730,10 +753,10 @@ def _apply_nv12_src():
         'ubfx r1,r10,#16,#8;add r3,r3,r1;ubfx r1,r11,#16,#8;add r3,r3,r1;adds r3,#2;lsrs r3,#2;'
         'orr r7,r0,r3,lsl #8;'
         'ldr r2,[sp,#36];cbz r2,nv12_twb;'
-        'push {r12};'
+        'push {r3,r12};'
         'ldrh r0,[r4];ldrh r1,[r12];orr r0,r0,r1,lsl #16;mov r1,r6;bl plut_blend_word;mov r6,r0;'
         'ldrh r0,[r5];mov r1,r7;bl plut_blend_word;mov r7,r0;'
-        'pop {r12};'
+        'pop {r3,r12};'
         'nv12_twb:strh r6,[r4],#2;lsrs r6,r6,#16;strh r6,[r12],#2;'
         'strh r7,[r5],#2;'
         'subs r9,#2;b nv12_col;'
