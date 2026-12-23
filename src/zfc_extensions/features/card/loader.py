@@ -45,8 +45,8 @@ RESULTS = {
     14: 'a load-time function reported failure', 15: 'skipped (safe mode)',
 }
 SIZES = dict(
-    stub=80, load=384, load_file=960, read_all=96, crc32=64, check_relocs=64, target=96,
-    validate=224, apply_relocs=192, peer_park=96, apply_edits=640, write_log=384, sync=160,
+    stub=80, load=384, load_file=960, read_all=96, crc32=112, check_relocs=64, target=96,
+    validate=224, apply_relocs=192, peer_park=96, apply_edits=640, write_log=416, sync=160,
     sections=256, check_init=64, call_init=112,
 )
 
@@ -151,19 +151,27 @@ def sources(f, resident_id, strings, info, table, a=_ZFC):
         good: movs r0,#1; b done;
         bad: movs r0,#0; done: add sp,#8; pop {{r4-r8,pc}};
     '''
+    # The card body is word-aligned. Fold one little-endian word into the
+    # accumulator at once and advance the same CRC table four times.
+    # The exported helper also accepts arbitrary buffers and odd byte counts.
+    crc_step = 'uxtb r3,r2; ldr r3,[r4,r3,lsl #2]; eor r2,r3,r2,lsr #8;'
     code['crc32'] = f'''
-        push {{r4-r6,lr}}; mvn r2,#0; {c('r4', table)}
-        byte: cmp r1,#0; beq done; ldrb r3,[r0],#1; eors r3,r3,r2; uxtb r3,r3;
-        lsrs r2,r2,#8; ldr r3,[r4,r3,lsl #2]; eors r2,r2,r3; subs r1,#1; b byte;
-        done: mvn r0,r2; pop {{r4-r6,pc}};
+        push {{r4,lr}}; mvn r2,#0; {c('r4', table)}
+        tst r0,#3; bne tail; cmp r1,#4; blo tail;
+        words: ldr r3,[r0],#4; eors r2,r3; {crc_step * 4}
+        subs r1,#4; cmp r1,#4; bhs words;
+        tail: cmp r1,#0; beq done;
+        byte: ldrb r3,[r0],#1; eors r2,r3; {crc_step} subs r1,#1; bne byte;
+        done: mvn r0,r2; pop {{r4,pc}};
     '''
     code['check_relocs'] = '''
-        push {r4,lr};
+        push {r4-r6,lr}; movs r5,#0;
         loop: cmp r1,#0; beq good; ldr r3,[r0],#4; lsrs r4,r3,#28; cmp r4,#1; bhi bad;
-        bic r3,r3,#0xF0000000; tst r3,#1; bne bad; adds r3,#4; cmp r3,r2; bhi bad;
+        bic r3,r3,#0xF0000000; tst r3,#1; bne bad; cmp r3,r5; blo bad;
+        adds r5,r3,#4; cmp r5,r2; bhi bad;
         subs r1,#1; b loop;
-        good: movs r0,#1; pop {r4,pc};
-        bad: movs r0,#0; pop {r4,pc};
+        good: movs r0,#1; pop {r4-r6,pc};
+        bad: movs r0,#0; pop {r4-r6,pc};
     '''
     code['target'] = f'''
         adds r2,r0,r1; bcs bad;
@@ -182,10 +190,12 @@ def sources(f, resident_id, strings, info, table, a=_ZFC):
         loop: cmp r4,r5; beq good; add r0,r4,#8; cmp r0,r5; bhi bad;
         ldrh r7,[r4]; ldrh r8,[r4,#2]; ldr r9,[r4,#4]; tst r9,#3; bne bad;
         add r0,r4,#8; adds r10,r0,r9; bcs bad; cmp r10,r5; bhi bad;
-        cmp r7,#2; bne not_relocs; str r0,[r6,#4]; lsrs r2,r9,#2; str r2,[r6,#8]; b next;
-        not_relocs: cmp r7,#3; bne not_edits; cmp r9,#4; blo bad;
+        cmp r7,#2; bne not_relocs; ldr r2,[r6,#4]; cmp r2,#0; bne bad;
+        str r0,[r6,#4]; lsrs r2,r9,#2; str r2,[r6,#8]; b next;
+        not_relocs: cmp r7,#3; bne not_edits; ldr r2,[r6,#12]; cmp r2,#0; bne bad; cmp r9,#4; blo bad;
         ldr r2,[r0]; str r2,[r6,#16]; adds r2,r0,#4; str r2,[r6,#12]; str r10,[r6,#20]; b next;
-        not_edits: cmp r7,#4; bne unknown; str r0,[r6,#24]; lsrs r2,r9,#2; str r2,[r6,#28]; b next;
+        not_edits: cmp r7,#4; bne unknown; ldr r2,[r6,#24]; cmp r2,#0; bne bad;
+        str r0,[r6,#24]; lsrs r2,r9,#2; str r2,[r6,#28]; b next;
         unknown: cmp r7,#1; beq bad; tst r8,#1; bne newer;
         next: mov r4,r10; b loop;
         good: movs r0,#0; pop {r4-r10,pc};
@@ -218,7 +228,7 @@ def sources(f, resident_id, strings, info, table, a=_ZFC):
         add r1,r4,#8; mov r2,r8;
         compare: ldrb r3,[r0],#1; ldrb r12,[r1],#1; cmp r3,r12; bne differs; subs r2,#1; bne compare;
         add r4,r10,r9,lsl #2; subs r5,#1; b loop;
-        good: movs r0,#0; movs r1,#0; pop {{r4-r10,pc}};
+        good: cmp r4,r6; bne bad; movs r0,#0; movs r1,#0; pop {{r4-r10,pc}};
         bad: movs r0,#8; mov r1,r7; pop {{r4-r10,pc}};
         differs: movs r0,#9; mov r1,r7; pop {{r4-r10,pc}};
     '''
@@ -338,8 +348,12 @@ def sources(f, resident_id, strings, info, table, a=_ZFC):
         mov r0,sp; movs r1,#48; {_n(a.MEMSET)} mvn r0,#0; str r0,[sp,#8];
         mov r0,sp; {c('r1', strings['log'])} {_n(a.SET_PATH)}
         mov r0,sp; {c('r1', a.CREATE)} movs r2,#0; {_n(a.OPEN)} {c('r1', a.SUCCESS)} cmp r0,r1; bne closefd;
-        movs r0,#0; str r0,[sp,#48]; ldr r0,[sp,#8]; add r1,sp,#56; sub r2,r8,r1; add r3,sp,#48; {_n(a.FD_WRITE)}
-        mov r0,sp; {_n(a.CLOSE)} b done;
+        add r7,sp,#56;
+        write_more: movs r0,#0; str r0,[sp,#48]; ldr r0,[sp,#8]; mov r1,r7;
+        sub r2,r8,r7; add r3,sp,#48; {_n(a.FD_WRITE)}
+        cmp r0,#0; bne log_close; ldr r0,[sp,#48]; cmp r0,#0; beq log_close;
+        sub r1,r8,r7; cmp r0,r1; bhi log_close; add r7,r7,r0; cmp r7,r8; blo write_more;
+        log_close: mov r0,sp; {_n(a.CLOSE)} b done;
         closefd: ldr r0,[sp,#8]; cmp r0,#0; blt done; {_n(a.FD_CLOSE)}
         done: add sp,#164; pop {{r4-r9,pc}};
         label: movs r1,#32; strb r1,[r8],#1; strb r0,[r8],#1; movs r1,#61; strb r1,[r8],#1; bx lr;
@@ -385,6 +399,10 @@ def sources(f, resident_id, strings, info, table, a=_ZFC):
         str r0,[sp,#80]; {c('r1', 0xFFFF)} add r11,r0,r1; bfc r11,#0,#16; str r11,[sp,#84];
         cmp r6,#0; beq skip_copy;
         mov r0,r11; add r1,r4,#8; mov r2,r6;
+        cmp r2,#32; blo cp_tail;
+        push {{r4-r10,lr}};
+        cp_block: ldmia r1!,{{r3-r10}}; stmia r0!,{{r3-r10}}; subs r2,#32; cmp r2,#32; bhs cp_block;
+        pop {{r4-r10,lr}}; cmp r2,#0; beq skip_copy;
         cp_tail: ldr r3,[r1],#4; str r3,[r0],#4; subs r2,#4; bne cp_tail;
         skip_copy:
         ldr r3,[sp,#60]; sub r3,r11,r3; mov r0,r11; mov r1,r7; mov r2,r8; {call('apply_relocs')}

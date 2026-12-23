@@ -105,6 +105,10 @@ class CardFormat(unittest.TestCase):
         e = p.edits[0]
         for bad in (
             replace(p, link_base=card.LINK_BASE + 2),
+            replace(p, link_base=-card.ALIGN),
+            replace(p, resident_id=1 << 32),
+            replace(p, link_base=0xffff0000, tail=bytes(65540)),
+            replace(p, relocs=p.relocs[::-1]),
             replace(p, edits=[e, e]),
             replace(p, edits=[replace(e, replacement=b'')]),
             replace(p, edits=[replace(e, address=card.DRAM_END - 1)]),
@@ -113,6 +117,14 @@ class CardFormat(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 card.pack(bad)
+
+    def test_tail_location_cannot_wrap_or_overwrite_an_edit(self):
+        writes = {}
+        blob = card.pack(linked())
+        for base in (-card.ALIGN, 1 << 32, (card.BASE + card.DRAM_ALIAS), card.RAM_LO):
+            with self.subTest(base=base), self.assertRaises(ValueError):
+                card.load(blob, IDENTITY, base, lambda addr, size: bytes(size), writes.__setitem__)
+        self.assertFalse(writes)
 
     def test_large_tail_uses_the_same_relocations(self):
         a, b = plan(BASES[0]), plan(BASES[1])

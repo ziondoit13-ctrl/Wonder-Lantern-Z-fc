@@ -285,13 +285,17 @@ def _section(kind, payload, flags=REQUIRED):
 
 def _validate_relocs(relocs, limit):
     end = 0
-    for offset, kind in sorted(relocs):
+    for offset, kind in relocs:
         if kind not in (ABS32, MOVT) or offset % 2 or offset < end or offset + 4 > limit:
-            raise ValueError('Bad or overlapping relocation')
+            raise ValueError('Bad, unsorted or overlapping relocation')
         end = offset + 4
 
 
 def _validate_patch(patch):
+    if not 0 <= patch.resident_id <= 0xFFFFFFFF:
+        raise ValueError('Resident identifier must be a 32-bit word')
+    if not 0 <= patch.link_base <= 0xFFFFFFFF or patch.link_base + len(patch.tail) > 1 << 32:
+        raise ValueError('Linked tail exceeds 32-bit address space')
     if patch.link_base % ALIGN:
         raise ValueError('Link base must be 64 KiB aligned')
     if any(o % 2 or not 0 <= o < len(patch.tail) for o in patch.init):
@@ -419,11 +423,15 @@ def load(blob, resident_id, tail_base, read_mem, write_mem):
         raise ValueError('Wrong resident firmware id')
     if tail_base % ALIGN:
         raise ValueError('Tail base must be 64 KiB aligned')
+    if not 0 <= tail_base <= 0xFFFFFFFF or tail_base + len(patch.tail) > 1 << 32:
+        raise ValueError('Loaded tail exceeds 32-bit address space')
     delta = (tail_base - patch.link_base) & 0xFFFFFFFF
     # Preflight every edit before writing a single byte
     plans = []
     for edit in patch.edits:
         dst = target_address(edit.address, len(edit.expected))
+        if patch.tail and dst < tail_base + len(patch.tail) and tail_base < dst + len(edit.expected):
+            raise ValueError('Edit overlaps the loaded card tail')
         actual = read_mem(dst, len(edit.expected))
         if actual != edit.expected:
             raise ValueError(f'Memory differs at {edit.address:#x}: expected {edit.expected.hex()}, got {actual.hex()}')
