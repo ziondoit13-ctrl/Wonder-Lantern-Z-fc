@@ -32,6 +32,9 @@ KEY_MOVIE_MODE = 0x188C
 KEY_SILENT_PHOTO = 0x46C            # Verified at Z fc 0x1010AD32 (SettingDataService_GearJudment.c:0x272)
 SHOT_RETURN = 0x10072527            # Target of displaced `b 0x10072526` at 0x100725D2
 WAV_BUF_SIZE = PCM_OFFSET - WAV_OFFSET
+MAX_WAV = MAX_DATA + 44
+if WAV_BUF_SIZE < MAX_WAV + 1 or PCM_OFFSET % 4:
+    raise ValueError('WAV input needs an extra byte for the EOF probe and aligned stereo output')
 if any(level % 25 or not 0 < level <= 375 for level in VOLUME_LEVELS) or len(VOLUME_LEVELS) > 8:
     raise ValueError('Volume levels must be multiples of 25% up to 375%')
 VOLUME_QUARTERS = sum((level // 25) << (4 * code) for code, level in enumerate(VOLUME_LEVELS))
@@ -56,7 +59,7 @@ def audio_code(addresses, path_table, anchor_table):
 
     codes['validate'] = f"""
             push {{r4,lr}}; cmp r1,#46; blo bad;
-            {c('r2', 17324)} cmp r1,r2; bhi bad;
+            {c('r2', MAX_WAV)} cmp r1,r2; bhi bad;
             ldr r2,[r0]; {c('r3', 0x46464952)} cmp r2,r3; bne bad;
             ldr r2,[r0,#4]; adds r2,#8; cmp r2,r1; bne bad;
             ldr r2,[r0,#8]; {c('r3', 0x45564157)} cmp r2,r3; bne bad;
@@ -73,15 +76,24 @@ def audio_code(addresses, path_table, anchor_table):
             bad: movs r0,#0; pop {{r4,pc}};
         """
 
-    codes['convert'] = """
-            push {r4-r11,lr}; sub sp,#4; mov r4,r0; mov r5,r1; lsrs r6,r2,#1;
-            add r11,r2,r2,lsl #1; lsl r11,r11,#2; movs r10,#6;
-            outer: ldrsh r7,[r4]; mov r8,r7; cmp r6,#1; beq last;
-            ldrsh r8,[r4,#2]; last: sub r8,r8,r7; mul r7,r7,r10; movs r9,#0;
-            inner: mla r0,r8,r9,r7; sdiv r0,r0,r10; mul r0,r0,r3; asr r0,r0,#2; ssat r0,#16,r0;
-            strh r0,[r5],#2; strh r0,[r5],#2; adds r9,#1; cmp r9,#6; bne inner;
-            adds r4,#2; subs r6,#1; bne outer;
-            mov r0,r11; add sp,#4; pop {r4-r11,pc};
+    # Emit six stereo frames per mono sample. Build the interpolated
+    # numerator by addition and preserve signed division before gain.
+    stereo = """
+            ssat r12,#16,r12,asr #2; bfi r12,r12,#16,#16;
+            str r12,[r1],#4;
+        """
+    step = "adds r2,r2,r7; sdiv r12,r2,r6; mul r12,r12,r3;" + stereo
+    codes['convert'] = f"""
+            cmp r2,#2; blo bad; tst r2,#1; bne bad;
+            movw r12,#{MAX_DATA}; cmp r2,r12; bhi bad;
+            push {{r4-r7,lr}}; mov r4,r0; lsrs r5,r2,#1; movs r6,#6;
+            add r0,r2,r2,lsl #1; lsls r0,r0,#2;
+            outer: ldrsh r2,[r4],#2; movs r7,#0; subs r5,#1; beq last;
+            ldrsh r7,[r4]; subs r7,r7,r2;
+            last: mul r12,r2,r3; {stereo}
+            muls r2,r6,r2; {step * 5}
+            cmp r5,#0; bne outer; pop {{r4-r7,pc}};
+            bad: movs r0,#0; bx lr;
         """
 
     codes['load'] = f"""
@@ -97,12 +109,14 @@ def audio_code(addresses, path_table, anchor_table):
             ldr r8,[sp,#8]; movs r0,#0; str r0,[r4,#{WAV_READY}];
             add r0,r4,#{WAV_OFFSET}; {c('r1', WAV_BUF_SIZE)} {native(CACHE_CLEAN_INVALIDATE)}
             movs r5,#0;
-            read_loop: {c('r2', 17325)} subs r2,r2,r5; beq read_end;
+            read_loop: {c('r2', MAX_WAV + 1)} subs r2,r2,r5; beq read_end;
             movs r0,#0; str r0,[sp,#48];
             mov r0,sp; add r1,r4,#{WAV_OFFSET}; add r1,r1,r5; add r3,sp,#48; {native(READ)}
             mov r6,r0; {c('r1', SUCCESS)} cmp r6,r1; bne read_end;
             ldr r0,[sp,#48]; cmp r0,#0; beq read_end;
-            add r5,r5,r0; b read_loop;
+            movw r1,#{MAX_WAV + 1}; subs r1,r1,r5; cmp r0,r1; bls read_ok;
+            movs r6,#0; b read_end;
+            read_ok: add r5,r5,r0; b read_loop;
             read_end: mov r0,sp; {native(CLOSE)} {c('r1', SUCCESS)} cmp r0,r1; beq closed;
             mov r0,r8; {native(FD_CLOSE)} cmp r0,#0; beq closed;
             str r8,[r4,#112]; b close_failed;
@@ -131,7 +145,10 @@ def audio_code(addresses, path_table, anchor_table):
             ldr r0,[r4,#{LENGTH}]; cmp r0,#0; beq ok;
             ldr r0,[r4,#{WAV_READY}]; cmp r0,#1; bne reload;
             add r0,r4,#{BUSY}; movs r1,#0; movs r2,#1; {call('cas')} cmp r0,#1; bne busy;
-            ldr r2,[r4,#{WAV_OFFSET + 40}]; add r0,r2,r2,lsl #1; lsls r0,r0,#2;
+            ldr r0,[r4,#{WAV_READY}]; cmp r0,#1; bne stale;
+            add r0,r4,#{WAV_OFFSET}; ldr r1,[r0,#40]; adds r1,#44;
+            {call('validate')} cmp r0,#0; beq stale;
+            mov r2,r0; add r0,r2,r2,lsl #1; lsls r0,r0,#2;
             ldr r1,[r4,#{LENGTH}]; cmp r0,r1; bne stale;
             {volume_factor()} add r0,r4,#{WAV_OFFSET + 44}; {c('r1', PCM_OFFSET)} add r1,r4,r1; {call('convert')}
             mov r5,r0; {c('r0', PCM_OFFSET)} add r0,r4,r0; mov r1,r5; {native(CACHE_CLEAN)}
