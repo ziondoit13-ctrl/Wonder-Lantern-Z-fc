@@ -34,13 +34,13 @@ ENTRIES = {
 }
 
 
-def compile_kernel(name):
+def compile_kernel(name, entry=None):
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         source, script, elf, raw = [tmp / f'effect.{ext}' for ext in ('c', 'ld', 'elf', 'bin')]
         source.write_text(f'#include "{name}.c"\n'
                           '__attribute__((section(".test"))) u32 run(const u32 *a) {\n'
-                          + ENTRIES[name] + '\n}\n', encoding='utf-8')
+                          + (entry or ENTRIES[name]) + '\n}\n', encoding='utf-8')
         script.write_text('ENTRY(run)\nSECTIONS { . = ' + hex(CODE) + '; '
                           '.text : { *(.test) *(.text*) *(.rodata*) } }\n', encoding='utf-8')
         subprocess.run([GCC, '-mthumb', '-mcpu=cortex-a7', '-mfloat-abi=soft', '-O2', '-std=c11',
@@ -66,7 +66,9 @@ def samples(pitch, height, smooth=False):
 def run(code, src, args, *, extra=b'', ell=None, count=False):
     t = Thumb(code)
     t.uc.mem_map(PLANE, 0x400000)
-    t.uc.mem_map(SCRATCH, 0x40000)
+    scratch_bytes = len(extra) if extra else skin.F5_SCRATCH if ell is not None else soft.SOFT_MEM_BYTES
+    t.uc.mem_map(SCRATCH, (scratch_bytes + 4095) & ~4095)
+    t.stub(0x10217026, lambda *_: 0)  # Yield in large Soft Focus frames.
     t.uc.mem_write(PLANE, bytes(src))
     if extra:
         t.uc.mem_write(SCRATCH, extra)
@@ -85,11 +87,12 @@ def run(code, src, args, *, extra=b'', ell=None, count=False):
     return t.uc.mem_read(PLANE, len(src)), result, instructions
 
 
-def compare_skin(code, w, h, level, smooth, count=False):
+def compare_skin(code, w, h, level, smooth, count=False, *, box=None):
     pitch = w + 12
     src = samples(pitch, h, smooth)
     passes, threshold, k = skin.LEVEL_PARAMS[level]
-    pk = skin.f5_pick(w, h, 2, w - 3, 3, h - 1, skin.F5_BUDGET)
+    box = box or (2, w - 3, 3, h - 1)
+    pk = skin.f5_pick(w, h, *box, skin.F5_BUDGET)
     base = pk['top'] * pitch + pk['left']
     args = (PLANE + base, pitch, pk['w'], pk['h'], ARG, passes, threshold, k, SCRATCH)
     arm, changed, instructions = run(code, src, args, ell=pk['ell'], count=count)
@@ -106,6 +109,19 @@ def compare_soft(code, w, h, style, level=2, smooth=False, count=False):
     soft.soft_plane(src, w, h, pitch, style, level)
     if result != 1 or src != arm:
         raise AssertionError('Soft Focus pixel mismatch')
+    return instructions
+
+
+def compare_grain(code, w, h, style, strength, preview, count=False):
+    seed = 0x12345678
+    data = grain.data_blob()
+    pitch = w + 12
+    src = samples(pitch, h)
+    args = (PLANE, pitch, w // 4, h, seed | 1, SCRATCH + grain.field_offset(style),
+            SCRATCH + grain.lut_offset(style, strength, preview))
+    arm, _, instructions = run(code, src, args, extra=data, count=count)
+    if grain.grain_plane(src, pitch, w, h, style, strength, preview, seed) != arm:
+        raise AssertionError('Film grain pixel mismatch')
     return instructions
 
 
@@ -196,9 +212,40 @@ class ArmEffects(unittest.TestCase):
                         if smooth:
                             self.assertGreater(changed, 0)
 
+    def test_skin_clipped_and_narrow_regions(self):
+        code = compile_kernel('skin_soften')
+        for w, h in ((4, 4), (8, 35), (12, 81), (128, 19), (1024, 33), (72, 513)):
+            for smooth in (True, 'mixed'):
+                with self.subTest(width=w, height=h, smooth=smooth):
+                    compare_skin(code, w, h, 3, smooth, box=(0, w, 0, h))
+
+    def test_pool_releases_unusable_scratch_before_retrying(self):
+        code = compile_kernel('soft_focus', """
+            u32 *wrap = 0, idx = 0;
+            u8 *base = pool_acquire(a[0], &wrap, &idx);
+            return (u32)base;""")
+        t = Thumb(code)
+        t.put(DATA, soft.SOFT_MEM_BYTES)
+        pool, freed = [], []
+        for i, (base, size) in enumerate(((0x8a600001, soft.SOFT_MEM_BYTES),
+                                          (0x8a600000, soft.SOFT_MEM_BYTES - 1),
+                                          (0xbf2fff00, soft.SOFT_MEM_BYTES),
+                                          (0x8a600000, soft.SOFT_MEM_BYTES))):
+            ptr = DATA + 512 + i * 32
+            t.put(ptr, 0, ptr + 8, base, size)
+            pool.append(ptr)
+        ptrs = pool.copy()
+        t.stub(0x100cc1ce, lambda *_: 0)
+        t.stub(0x100cc318, lambda *_: 1)
+        t.stub(0x100cc1ee, lambda *_: pool.pop(0))
+        t.stub(0x100cc264, lambda ptr, *_: freed.append(ptr))
+        self.assertEqual(t.run(DATA), 0x8a600000)
+        self.assertEqual(freed, ptrs[:3])
+
     def test_soft_interpolation_and_clamped_borders(self):
         code = compile_kernel('soft_focus')
-        for w, h in ((68, 49), (304, 51), (608, 55), (1212, 33), (2412, 21), (4804, 17)):
+        for w, h in ((68, 49), (296, 11), (300, 1024), (304, 51), (596, 13), (600, 11), (608, 55),
+                     (1200, 9), (1212, 33), (2400, 21), (2412, 21), (4804, 17), (6144, 33)):
             for style in (soft.STYLE_WHITE, soft.STYLE_BLACK):
                 with self.subTest(width=w, style=style):
                     compare_soft(code, w, h, style)
@@ -208,21 +255,36 @@ class ArmEffects(unittest.TestCase):
 
     def test_grain_bursts_partial_tiles_and_seed(self):
         code = compile_kernel('film_grain')
-        data = grain.data_blob()
-        seed = 0x12345678
         for style in (1, 2):
-            for w, h in ((20, 8), (276, 260)):
+            for w, h in ((20, 8), (276, 260), (8192, 8)):
                 for strength, preview in ((1, True), (6, False)):
                     with self.subTest(style=style, width=w, strength=strength):
-                        src = samples(w + 8, h)
-                        args = (PLANE, w + 8, w // 4, h, seed | 1, SCRATCH + grain.field_offset(style),
-                                SCRATCH + grain.lut_offset(style, strength, preview))
-                        arm, _, _ = run(code, src, args, extra=data)
-                        self.assertEqual(grain.grain_plane(src, w + 8, w, h, style, strength, preview, seed), arm)
+                        compare_grain(code, w, h, style, strength, preview)
+
+    def test_grain_packed_lanes_and_saturation(self):
+        data = grain.data_blob()
+        self.assertEqual((min(data[:grain.LUTS_OFFSET]), max(data[:grain.LUTS_OFFSET])), (1, 63))
+        self.assertEqual(max(data[grain.LUTS_OFFSET:]), 20)
+        code = compile_kernel('film_grain', """
+            u32 *dst = (u32 *)a[0];
+            const u32 *noise = (const u32 *)a[1];
+            const u8 *lut = (const u8 *)(noise + a[2]);
+            for (u32 i = 0; i < a[2]; ++i) dst[i] = grain_word(dst[i], noise[i], lut);
+            return 1;""")
+        pixels = bytes(range(256)) * 63
+        noise = b''.join(bytes((i, 64 - i, i, 64 - i)) * 64 for i in range(1, 64))
+        args = PLANE, SCRATCH, len(pixels) // 4
+        for step in range(21):
+            arm, _, _ = run(code, pixels, args, extra=noise + bytes([step]) * 1024)
+            ref = bytes(min(255, max(0, y + (((n - 32) * step + 8) >> 4))) for y, n in zip(pixels, noise))
+            self.assertEqual(arm, ref, f'grain step {step}')
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--counts']:
+        kernel = compile_kernel('film_grain')
+        n = compare_grain(kernel, 1920, 12, 2, 6, False, count=True)
+        print(f'Grain 1920x12 instructions={n}')
         kernel = compile_kernel('skin_soften')
         for smooth in (True, False, 'mixed'):
             changed, n = compare_skin(kernel, 96, 64, 3, smooth, count=True)

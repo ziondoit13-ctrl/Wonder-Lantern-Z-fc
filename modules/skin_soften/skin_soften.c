@@ -8,8 +8,10 @@
  * (B84). Reads human face boxes from Z30's AF subject table 0xC2597990 (with
  * detection-hook latch fallback in state), applies 4x4 edge-preserving
  * smoothing + feathered ellipse + pixel gradient gate on each face region.
- * Host reference: z30_extensions.host.skin_soften.skin_soften_plane.
+ * Host reference: zfc_extensions.host.skin_soften.skin_soften_plane.
  */
+
+#include <arm_acle.h>
 
 typedef unsigned int u32;
 typedef int s32;
@@ -88,13 +90,8 @@ enum {
 #define CACHE_CLEAN_INVALIDATE ((void (*)(void *, u32))0x1020449Du)
 #define CACHE_CLEAN            ((void (*)(void *, u32))0x1020442Du)
 
-/* Stock Z fc C 1.81 image-pool manager. */
-#define POOL_INACTIVE ((u32 (*)(u32))0x100CC1CFu)
-#define POOL_ALLOC    ((u32 *(*)(u32, u32, u32))0x100CC1EFu)
-#define POOL_FREE     ((u32 (*)(u32 *, u32))0x100CC265u)
-#define POOL_AVAIL    ((u32 (*)(u32, u32))0x100CC319u)
-#define POOL_DRAM_LO  0x8A600000u
-#define POOL_DRAM_HI  0xBF300000u
+#include "../photo_scratch.h"
+
 
 #define F5_BLOCK      4
 #define F5_MAX_W      1024u
@@ -117,46 +114,13 @@ typedef struct {
     s32 otag[9], stag[3][3], dtag[2], rtag[4];
 } f5_ctx;
 
-static inline u32 pool_candidate(u32 i)
-{
-    if (i == 0u) return 0x10u;
-    if (i == 1u) return 0x00u;
-    if (i == 2u) return 0x11u;
-    return 0x2Cu;
-}
-
-static u8 *pool_acquire(u32 bytes, u32 **out_wrapper, u32 *out_idx)
-{
-    for (u32 i = 0u; i < 4u; ++i) {
-        u32 idx = pool_candidate(i);
-        if (POOL_INACTIVE(idx) != 0u) continue;
-        if (POOL_AVAIL(idx, bytes) == 0u) continue;
-        u32 *wrap = POOL_ALLOC(0u, idx, bytes);
-        if (!wrap) continue;
-        u32 *desc = (u32 *)wrap[1];
-        if (!desc) { POOL_FREE(wrap, idx); continue; }
-        u32 base = desc[0], sz = desc[1];
-        if (base < POOL_DRAM_LO || base >= POOL_DRAM_HI || sz < bytes || base + bytes > POOL_DRAM_HI) {
-            POOL_FREE(wrap, idx);
-            continue;
-        }
-        *out_wrapper = wrap;
-        *out_idx = idx;
-        return (u8 *)base;
-    }
-    return (u8 *)0;
-}
-
 #include "../photo_plane.h"
 
-static u32 f5_div(u32 n, u32 d)
+/* Cortex-A7 has UDIV. The detector grid and face sizes have already
+ * been checked for zero by the time they reach these divisions. */
+static inline u32 f5_div(u32 n, u32 d)
 {
-    u32 q = 0u, rem = 0u;
-    for (s32 i = 31; i >= 0; --i) {
-        rem = (rem << 1) | ((n >> i) & 1u);
-        if (rem >= d) { rem -= d; q |= 1u << i; }
-    }
-    return q;
+    return n / d;
 }
 
 static u32 f5_same_ratio(u32 w, u32 h, u32 other_w, u32 other_h)
@@ -173,18 +137,21 @@ static u32 f5_scratch_bytes(u32 w, u32 passes)
 
 static u8 *f5_orig(f5_ctx *c, s32 j)
 {
-    u32 slot = (u32)j;
-    while (slot >= c->no) slot -= c->no;
+    u32 slot = (u32)j % c->no;
     u8 *row = c->orig + slot * c->cw;
     if (c->otag[slot] != j) {
         u32 y0 = (u32)j << 2;
+        const volatile u32 *lines[4];
+        for (u32 dy = 0u; dy < 4u; ++dy) {
+            u32 yy = y0 + dy < c->h ? y0 + dy : c->h - 1u;
+            lines[dy] = (const volatile u32 *)(c->img + yy * c->pitch);
+        }
         for (u32 bx = 0u; bx < c->sw; ++bx) {
-            u32 sum = 0u;
-            for (u32 dy = 0u; dy < 4u; ++dy) {
-                u32 yy = y0 + dy < c->h ? y0 + dy : c->h - 1u;
-                u32 wd = ((const volatile u32 *)(c->img + yy * c->pitch))[bx];
-                sum += (wd & 255u) + ((wd >> 8) & 255u) + ((wd >> 16) & 255u) + (wd >> 24);
-            }
+            /* The sum of unsigned byte differences from zero is a row sum. */
+            u32 sum = __usad8(lines[0][bx], 0u);
+            sum += __usad8(lines[1][bx], 0u);
+            sum += __usad8(lines[2][bx], 0u);
+            sum += __usad8(lines[3][bx], 0u);
             row[bx] = (u8)((sum + 8u) >> 4);
         }
         c->otag[slot] = j;
@@ -247,23 +214,51 @@ static u8 *f5_raw(f5_ctx *c, s32 j)
     return row;
 }
 
-static u32 f5_alpha_row(f5_ctx *c, const f5_ell *e, s32 y)
+static u32 f5_alpha_row(f5_ctx *c, const f5_ell *e, s32 y, s32 x0, s32 x1)
 {
-    u32 any = 0u;
-    for (u32 x = 0u; x < c->w; ++x) c->alpha[x] = 0u;
     if (y <= 0 || y + 1 >= (s32)c->h || y < e->y0 || y >= e->y1) return 0u;
     s32 v = (e->v0 + (y - e->y0) * e->t) >> 12;
-    for (s32 x = e->x0; x < e->x1; ++x) {
-        if (x <= 0 || x + 1 >= (s32)c->w) continue;
+    u32 any = 0u;
+    for (s32 x = x0; x < x1; ++x) {
         s32 u = (e->u0 + (x - e->x0) * e->s) >> 12;
         s32 r2 = (u * u + v * v) >> 12;
-        if (r2 < 4096) {
-            s32 a = ((4096 - r2) * 8000) >> 16;
-            if (a > 255) a = 255;
-            if (a) { c->alpha[x] = (u8)a; any = 1u; }
-        }
+        s32 a = ((4096 - r2) * 8000) >> 16;
+        c->alpha[x] = (u8)__usat(a, 8);
+        any |= c->alpha[x];
     }
     return any;
+}
+
+/* Independent byte lanes. Saturating subtraction and the maximum
+ * bound guarantee that the addition cannot carry into an adjacent lane. */
+static inline u32 f5_max4(u32 a, u32 b)
+{
+    return a + __uqsub8(b, a);
+}
+
+static inline u32 f5_abs4(u32 a, u32 b)
+{
+    return __uqsub8(a, b) | __uqsub8(b, a);
+}
+
+/* Rows and destinations in scratch are word-aligned. Form forward
+ * differences four pixels at a time, then include the adjacent columns.
+ * Replicate the final luma sample and never read beyond the last word. */
+static void f5_gradient(const u32 *u, const u32 *v, u32 *out, u32 words)
+{
+    u32 left = 0u, mid = 0u;
+    for (u32 i = 0u; i < words; ++i) {
+        u32 a = u[i];
+        u32 right = (a >> 8) | (i + 1u < words ? u[i + 1u] << 24 : a & 0xFF000000u);
+        u32 here = f5_max4(f5_abs4(a, v[i]), f5_abs4(a, right));
+        if (i) {
+            u32 l = (mid << 8) | (left >> 24), r = (mid >> 8) | (here << 24);
+            out[i - 1u] = f5_max4(mid, f5_max4(l, r));
+        }
+        left = mid;
+        mid = here;
+    }
+    out[words - 1u] = f5_max4(mid, f5_max4((mid << 8) | (left >> 24), mid >> 8));
 }
 
 static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
@@ -271,7 +266,7 @@ static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
 {
     f5_ctx c;
     u32 changed = 0u;
-    if (w < 4u || h < 4u || w > F5_MAX_W || ((w | pitch | (u32)img | (u32)scr) & 3u) ||
+    if (w < 4u || h < 4u || w > F5_MAX_W || pitch < w || ((w | pitch | (u32)img | (u32)scr) & 3u) ||
         passes < 1u || passes > 3u || f5_scratch_bytes(w, passes) > F5_SCRATCH)
         return 0u;
     c.img = img; c.pitch = pitch; c.w = w; c.h = h; c.passes = passes; c.thr = thr;
@@ -291,6 +286,8 @@ static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
 
     /* Consecutive windows share two of three gradient rows. The maximum
        below is order-independent, so a ring fits in the existing scratch. */
+    s32 x0 = e->x0 > 0 ? e->x0 : 1;
+    s32 x1 = e->x1 < (s32)w ? e->x1 : (s32)w - 1;
     s32 last_active = -2;
     u32 next_grad = 0u;
     for (s32 r = 0; r < (s32)h; ++r) {
@@ -302,31 +299,19 @@ static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
             s32 q = r - 1 + i;
             row[i] = f5_raw(&c, q < 0 ? 0 : q >= (s32)h ? (s32)h - 1 : q);
         }
-        if (!f5_alpha_row(&c, e, r)) continue;
+        if (!f5_alpha_row(&c, e, r, x0, x1)) continue;
         u32 first_pair = last_active + 1 == r ? 2u : 0u;
         last_active = r;
         for (u32 pair = first_pair; pair < 3u; ++pair) {
             const u8 *uu = row[pair], *vv = row[pair + 1u];
             u8 *g = c.grad + next_grad * c.fw;
             if (++next_grad == 3u) next_grad = 0u;
-            /* Cache each three-column maximum along with the gradient row. */
-            s32 prev = 0, left = 0;
-            for (u32 x = 0u; x < w; ++x) {
-                s32 d = vv[x] - uu[x], n = x + 1u < w ? uu[x + 1u] - uu[x] : 0;
-                if (d < 0) d = -d;
-                if (n < 0) n = -n;
-                s32 here = d > n ? d : n;
-                s32 peak = left > prev ? left : prev;
-                if (x) g[x - 1u] = (u8)(peak > here ? peak : here);
-                left = prev;
-                prev = here;
-            }
-            g[w - 1u] = (u8)(left > prev ? left : prev);
+            f5_gradient((const u32 *)uu, (const u32 *)vv, (u32 *)g, w >> 2);
         }
         const u8 *g0 = c.grad, *g1 = g0 + c.fw, *g2 = g1 + c.fw;
         const u8 *cur = row[1];
         volatile u8 *dst = img + (u32)r * pitch;
-        for (u32 x = 0u; x < w; ++x) {
+        for (s32 x = x0; x < x1; ++x) {
             s32 al = c.alpha[x];
             if (!al) continue;
             s32 edge = g0[x] > g1[x] ? g0[x] : g1[x];

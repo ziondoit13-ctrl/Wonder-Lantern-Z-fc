@@ -61,12 +61,24 @@ static inline __attribute__((always_inline)) u32 hash32(u32 v)
     return v ^ (v >> 16);
 }
 
+static inline __attribute__((always_inline)) u32 odd_bytes(u32 v)
+{
+    u32 out;
+    __asm__("uxtb16 %0, %1, ror #8" : "=r"(out) : "r"(v));
+    return out;
+}
+
 static inline __attribute__((always_inline)) u32 grain_word(u32 v, u32 n, const u8 *lut)
 {
     u32 step = lut[__usad8(v, 0u)];
-    u32 even = ((__uxtb16(n) * step + 0x00080008u) >> 4) & 0x00FF00FFu;
-    u32 odd = ((__uxtb16((n >> 8) | (n << 24)) * step + 0x00080008u) << 4) & 0xFF00FF00u;
-    u32 delta = __usub8(even | odd, step * 0x02020202u);
+    /* For noise in 1..63 and step in 0..20, each 16-bit lane stays
+       within 0..65535. Its high byte is 128 + ((noise - 32) * step + 8) / 16
+       rounded down. Flip bit 7 to make a signed delta for QADD8. */
+    u32 scaled = step << 4;
+    u32 bias = 0x80808080u - step * 0x02000200u;
+    u32 even = odd_bytes(__uxtb16(n) * scaled + bias);
+    u32 odd = (odd_bytes(n) * scaled + bias) & 0xFF00FF00u;
+    u32 delta = (even | odd) ^ 0x80808080u;
     return (u32)__qadd8((int)(v ^ 0x80808080u), (int)delta) ^ 0x80808080u;
 }
 

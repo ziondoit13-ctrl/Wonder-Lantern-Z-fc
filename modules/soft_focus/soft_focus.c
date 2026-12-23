@@ -9,6 +9,8 @@
  * Built position-independent with no relocations or GOT/PLT.
  */
 
+#include <arm_acle.h>
+
 typedef unsigned int u32;
 typedef int s32;
 typedef unsigned short u16;
@@ -60,56 +62,30 @@ enum { R_OK = 1, R_POOL = 2, R_DESCRIPTOR = 3, R_MODE = 4, R_TRANSLATION = 5, R_
 #define CACHE_CLEAN_INVALIDATE ((void (*)(void *, u32))0x1020449Du)
 #define CACHE_CLEAN            ((void (*)(void *, u32))0x1020442Du)
 
-/* Stock Z fc C 1.81 image-pool manager (0x8A600000..0xBF2FFFFF). */
-#define POOL_INACTIVE ((u32 (*)(u32))0x100CC1CFu)
-#define POOL_ALLOC    ((u32 *(*)(u32, u32, u32))0x100CC1EFu)
-#define POOL_FREE     ((u32 (*)(u32 *, u32))0x100CC265u)
-#define POOL_AVAIL    ((u32 (*)(u32, u32))0x100CC319u)
-#define POOL_DRAM_LO  0x8A600000u
-#define POOL_DRAM_HI  0xBF300000u
+#include "../photo_scratch.h"
+
 
 #define SOFT_T_HI     176
 #define SOFT_GRID_MAX 76800u    /* 320 x 240 u16 */
 #define SOFT_SIDE_MAX 512u
 #define SOFT_W_MAX    6144u
-#define SOFT_MEM      0x30000u  /* 192 KiB */
+#define SOFT_MEM      0x29000u  /* 164 KiB */
+#define SOFT_SPANS    (SOFT_SIDE_MAX + 2u)
 
 typedef struct {
-    u16 *grid, *tmp, *rv;
-    u32 *acc, *xt;
-    u8 *row;
+    u16 i, j, fraction, count;
+} soft_span;
+
+_Static_assert(SOFT_GRID_MAX * 2u + SOFT_SIDE_MAX * 6u + 256u + SOFT_SPANS * sizeof(soft_span)
+               + 31u + SOFT_W_MAX <= SOFT_MEM, "soft focus scratch layout");
+
+typedef struct {
+    u16 *grid, *rv;
+    u32 *acc;
+    soft_span *spans;
+    u8 *row, *levels;
     u32 lb, passes, s, n, gw, gh, mode, k;
 } soft_ctx;
-
-static inline u32 pool_candidate(u32 i)
-{
-    if (i == 0u) return 0x10u;
-    if (i == 1u) return 0x00u;
-    if (i == 2u) return 0x11u;
-    return 0x2Cu;
-}
-
-static u8 *pool_acquire(u32 bytes, u32 **out_wrapper, u32 *out_idx)
-{
-    for (u32 i = 0u; i < 4u; ++i) {
-        u32 idx = pool_candidate(i);
-        if (POOL_INACTIVE(idx) != 0u) continue;
-        if (POOL_AVAIL(idx, bytes) == 0u) continue;
-        u32 *wrap = POOL_ALLOC(0u, idx, bytes);
-        if (!wrap) continue;
-        u32 *desc = (u32 *)wrap[1];
-        if (!desc) { POOL_FREE(wrap, idx); continue; }
-        u32 base = desc[0], sz = desc[1];
-        if (base < POOL_DRAM_LO || base >= POOL_DRAM_HI || sz < bytes || base + bytes > POOL_DRAM_HI) {
-            POOL_FREE(wrap, idx);
-            continue;
-        }
-        *out_wrapper = wrap;
-        *out_idx = idx;
-        return (u8 *)base;
-    }
-    return (u8 *)0;
-}
 
 static inline void copy_words_in(u32 *dst, const volatile u32 *src, u32 words)
 {
@@ -147,53 +123,80 @@ static void soft_plan(u32 W, u32 *lb, u32 *passes, u32 *s, u32 *n)
     *lb = l; *passes = p ? p : 1u; *s = st; *n = B >= 8u ? 8u : B;
 }
 
-static void soft_acc(u32 *acc, const u8 *row, u32 W, u32 lb, u32 s, u32 n, u32 black)
+/* Work on full cells without per-sample bounds checks. Only the last
+ * partial cell repeats its rightmost pixel. The row scratch is word aligned. */
+static inline u32 soft_sample(const u8 *p, u32 step, const u8 *highlights)
 {
+    u32 sum = 0u;
+    if (highlights) {
+        #pragma GCC unroll 8
+        for (u32 j = 0u; j < 8u; ++j)
+            sum += highlights[p[j * step]];
+    } else if (step == 1u) {
+        const u32 *q = (const u32 *)p;
+        sum = __usad8(q[0], 0u) + __usad8(q[1], 0u);
+    } else {
+        #pragma GCC unroll 8
+        for (u32 j = 0u; j < 8u; ++j)
+            sum += p[j * step];
+    }
+    return sum;
+}
+
+static void soft_acc(u32 *acc, const u8 *row, u32 W, u32 lb, u32 s, u32 n, const u8 *highlights)
+{
+    u32 full = W >> lb, g = 0u;
+    if (n == 8u)
+        for (; g < full; ++g)
+            acc[g] += soft_sample(row + (g << lb) + (s >> 1), s, highlights);
     u32 gw = (W + (1u << lb) - 1u) >> lb;
-    for (u32 g = 0u; g < gw; ++g) {
+    for (; g < gw; ++g) {
         u32 x = (g << lb) + (s >> 1), sum = 0u;
         for (u32 j = 0u; j < n; ++j, x += s) {
-            s32 v = row[x < W ? x : W - 1u];
-            if (black) {
-                v = ((v - SOFT_T_HI) * 826) >> 8;
-                if (v < 0) v = 0;
-                if (v > 255) v = 255;
-            }
-            sum += (u32)v;
+            u32 v = row[x < W ? x : W - 1u];
+            sum += highlights ? highlights[v] : v;
         }
         acc[g] += sum;
     }
 }
 
-static void soft_cell(u32 *acc, u16 *grow, u32 gw, u32 n)
+static u32 soft_cell(u32 *acc, u16 *grow, u32 gw, u32 n)
 {
     u32 sh = 0u;
     while ((1u << sh) < n) ++sh;
     sh <<= 1;
-    for (u32 g = 0u; g < gw; ++g) { grow[g] = (u16)((acc[g] << 4) >> sh); acc[g] = 0u; }
+    u32 any = 0u;
+    for (u32 g = 0u; g < gw; ++g) {
+        u32 value = (acc[g] << 4) >> sh;
+        grow[g] = (u16)value;
+        any |= value;
+        acc[g] = 0u;
+    }
+    return any;
 }
 
-static void soft_blur(u16 *g, u32 gw, u32 gh, u32 passes, u16 *tmp)
+/* Keep the previous two original values in registers. This repeats the
+ * edge sample and preserves the rounding after every horizontal and vertical pass. */
+static inline __attribute__((always_inline)) void soft_blur_line(u16 *row, u32 count, u32 stride)
 {
-    for (u32 y = 0u; y < gh; ++y) {
-        u16 *r = g + y * gw;
-        for (u32 p = 0u; p < passes; ++p) {
-            for (u32 x = 0u; x < gw; ++x) tmp[x] = r[x];
-            for (u32 x = 0u; x < gw; ++x) {
-                u32 a = tmp[x ? x - 1u : 0u], c = tmp[x + 1u < gw ? x + 1u : gw - 1u];
-                r[x] = (u16)((a + 2u * tmp[x] + c + 2u) >> 2);
-            }
-        }
+    u32 left = *row, mid = left;
+    for (u32 i = 1u; i < count; ++i) {
+        u32 right = row[stride];
+        *row = (u16)((left + 2u * mid + right + 2u) >> 2);
+        left = mid; mid = right;
+        row += stride;
     }
-    for (u32 x = 0u; x < gw; ++x) {
-        for (u32 p = 0u; p < passes; ++p) {
-            for (u32 y = 0u; y < gh; ++y) tmp[y] = g[y * gw + x];
-            for (u32 y = 0u; y < gh; ++y) {
-                u32 a = tmp[y ? y - 1u : 0u], c = tmp[y + 1u < gh ? y + 1u : gh - 1u];
-                g[y * gw + x] = (u16)((a + 2u * tmp[y] + c + 2u) >> 2);
-            }
-        }
-    }
+    *row = (u16)((left + 3u * mid + 2u) >> 2);
+}
+
+static void soft_blur(u16 *g, u32 gw, u32 gh, u32 passes)
+{
+    for (u32 y = 0u; y < gh; ++y)
+        for (u32 p = 0u; p < passes; ++p)
+            soft_blur_line(g + y * gw, gw, 1u);
+    for (u32 x = 0u; x < gw; ++x)
+        for (u32 p = 0u; p < passes; ++p)
+            soft_blur_line(g + x, gh, gw);
 }
 
 static u32 soft_coord(u32 v, u32 lb, u32 gn)
@@ -232,24 +235,38 @@ static inline __attribute__((always_inline)) void soft_run(u8 *p, u32 cnt, s32 a
     }
 }
 
-static void soft_row(u8 *row, u32 W, const u16 *rv, const u32 *xt, u32 gw, u32 mode, u32 k, u32 lb)
+/* The horizontal interpolation intervals depend only on width. Build
+ * once for all rows, including the clamped runs at the two borders. */
+static u32 soft_spans(soft_span *out, u32 W, u32 gw, u32 lb)
 {
-    u32 st = 256u >> lb, sh = 8u - lb, x = 0u;
-    while (x < W) {
-        u32 c = xt[x], i = c & 0xFFFFu, f = c >> 16, j = i + 1u < gw ? i + 1u : gw - 1u;
-        s32 a = rv[i], d = (s32)rv[j] - a;
+    u32 st = 256u >> lb, sh = 8u - lb, n = 0u;
+    for (u32 x = 0u; x < W;) {
+        u32 c = soft_coord(x, lb, gw), i = c & 0xFFFFu, f = c >> 16, j = i + 1u;
         u32 cnt;
-        if (i + 1u >= gw) { cnt = W - x; d = 0; }
-        else if (!f && (x + 1u >= W || xt[x + 1u] == c)) {
+        if (j >= gw) { cnt = W - x; j = i; }
+        else if (!f && (x + 1u >= W || soft_coord(x + 1u, lb, gw) == c)) {
             cnt = 1u;
-            while (x + cnt < W && xt[x + cnt] == c) ++cnt;
-            d = 0;
+            while (x + cnt < W && soft_coord(x + cnt, lb, gw) == c) ++cnt;
+            j = i;
         } else {
             cnt = (256u - f + st - 1u) >> sh;
             if (cnt > W - x) cnt = W - x;
         }
-        soft_run(row + x, cnt, a * 256 + d * (s32)f + 128, d * (s32)st, mode, (s32)k);
+        if (n >= SOFT_SPANS) return 0u;
+        out[n++] = (soft_span){(u16)i, (u16)j, (u16)f, (u16)cnt};
         x += cnt;
+    }
+    return n;
+}
+
+static void soft_row(u8 *row, const u16 *rv, const soft_span *spans, u32 n, u32 mode, u32 k, u32 lb)
+{
+    s32 st = 256 >> lb;
+    for (u32 x = 0u; x < n; ++x) {
+        const soft_span *run = spans + x;
+        s32 a = rv[run->i], d = (s32)rv[run->j] - a;
+        soft_run(row, run->count, a * 256 + d * run->fraction + 128, d * st, mode, (s32)k);
+        row += run->count;
     }
 }
 
@@ -269,10 +286,10 @@ static void soft_layout(u8 *m, soft_ctx *x)
 {
     x->grid = (u16 *)m;
     x->acc = (u32 *)(m + SOFT_GRID_MAX * 2u);
-    x->tmp = (u16 *)(x->acc + SOFT_SIDE_MAX);
-    x->rv = x->tmp + SOFT_SIDE_MAX;
-    x->xt = (u32 *)(x->rv + SOFT_SIDE_MAX);
-    x->row = (u8 *)(((u32)(x->xt + SOFT_W_MAX) + 31u) & ~31u);
+    x->levels = (u8 *)(x->acc + SOFT_SIDE_MAX);
+    x->rv = (u16 *)(x->levels + 256u);
+    x->spans = (soft_span *)(x->rv + SOFT_SIDE_MAX);
+    x->row = (u8 *)(((u32)(x->spans + SOFT_SPANS) + 31u) & ~31u);
 }
 
 static u32 apply_soft(u8 *mem, u32 yb, u32 pitch, u32 W, u32 H, u32 style, u32 level, u32 cached)
@@ -290,7 +307,14 @@ static u32 apply_soft(u8 *mem, u32 yb, u32 pitch, u32 W, u32 H, u32 style, u32 l
     u32 words = ((W + 3u) & ~3u) >> 2;
     u32 row_bytes = words << 2;
     u32 yield_en = H >= 512u;
-    u32 rows_seen = 0u;
+    u32 rows_seen = 0u, any = 0u;
+    u8 *highlights = (u8 *)0;
+    if (style == 2u) {
+        /* Black mist samples the same 8-bit transfer function for the whole frame. */
+        highlights = x.levels;
+        for (u32 i = 0u; i < 256u; ++i)
+            highlights[i] = (u8)(i > SOFT_T_HI ? ((i - SOFT_T_HI) * 826u) >> 8 : 0u);
+    }
 
     for (u32 g = 0u; g < x.gw; ++g) x.acc[g] = 0u;
     for (u32 gy = 0u; gy < x.gh; ++gy) {
@@ -300,21 +324,26 @@ static u32 apply_soft(u8 *mem, u32 yb, u32 pitch, u32 W, u32 H, u32 style, u32 l
             u8 *plane_row = (u8 *)(yb + y * pitch);
             if (cached) CACHE_CLEAN_INVALIDATE(plane_row, row_bytes);
             copy_words_in((u32 *)x.row, (const volatile u32 *)plane_row, words);
-            soft_acc(x.acc, x.row, W, x.lb, x.s, x.n, x.mode == 2u);
+            soft_acc(x.acc, x.row, W, x.lb, x.s, x.n, highlights);
             if (yield_en && (++rows_seen & 31u) == 0u) RTOS_SLEEP(1u);
         }
-        soft_cell(x.acc, x.grid + gy * x.gw, x.gw, x.n);
+        any |= soft_cell(x.acc, x.grid + gy * x.gw, x.gw, x.n);
     }
 
-    soft_blur(x.grid, x.gw, x.gh, x.passes, x.tmp);
-    for (u32 col = 0u; col < W; ++col) x.xt[col] = soft_coord(col, x.lb, x.gw);
+    if (highlights && !any) {
+        __asm__ volatile ("dsb sy" ::: "memory");
+        return 1u;
+    }
+    soft_blur(x.grid, x.gw, x.gh, x.passes);
+    u32 span_count = soft_spans(x.spans, W, x.gw, x.lb);
+    if (!span_count) return 0u;
 
     for (u32 y = 0u; y < H; ++y) {
         u8 *plane_row = (u8 *)(yb + y * pitch);
         if (cached) CACHE_CLEAN_INVALIDATE(plane_row, row_bytes);
         copy_words_in((u32 *)x.row, (const volatile u32 *)plane_row, words);
         soft_rowv(x.grid, x.gw, x.gh, x.lb, y, x.rv);
-        soft_row(x.row, W, x.rv, x.xt, x.gw, x.mode, x.k, x.lb);
+        soft_row(x.row, x.rv, x.spans, span_count, x.mode, x.k, x.lb);
         copy_words_out((volatile u32 *)plane_row, (const u32 *)x.row, words);
         if (cached) CACHE_CLEAN(plane_row, row_bytes);
         if (yield_en && (y & 31u) == 31u) RTOS_SLEEP(1u);

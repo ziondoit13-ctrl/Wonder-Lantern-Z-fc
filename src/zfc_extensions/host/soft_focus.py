@@ -15,7 +15,7 @@ SOFT_T_HI = 176
 SOFT_GRID_MAX = 76800    # u16 grid entries: 320 x 240
 SOFT_SIDE_MAX = 512      # max gw, gh
 SOFT_W_MAX = 6144
-SOFT_MEM_BYTES = 0x30000  # 192 KiB pool allocation
+SOFT_MEM_BYTES = 0x29000  # 164 KiB pool allocation
 
 # Strength k (Q8) indexed by [style][level]: White (51/90/128), Black (96/160/224)
 STRENGTH_K = {
