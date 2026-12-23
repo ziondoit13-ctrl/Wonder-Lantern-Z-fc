@@ -98,7 +98,7 @@ def main():
         if args.action == 'batch':
             results = build_slots(args.cubes, args.output, args.start_slot, args.jobs)
             for src, dst, digest in results:
-                print(f'{src} -> {dst}  SHA-256 {digest}')
+                print(f'{src} -> {dst}  payload SHA-256 {digest}')
             print(f'Verified {len(results)} files in {time.perf_counter() - start:.3f} s')
             return
         if args.action == 'convert':
@@ -109,7 +109,7 @@ def main():
             result = lut.build_yf4_file(args.cube, args.output, args.title)
             print(f"Wrote {args.output} from a {result['source_size']}³ grid in {time.perf_counter() - start:.3f} s")
         digest = verify(args.output)
-        print(f'Verified {args.output}  SHA-256 {digest}')
+        print(f'Verified {args.output}  payload SHA-256 {digest}')
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

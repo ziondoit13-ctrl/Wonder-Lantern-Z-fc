@@ -1,0 +1,15 @@
+# The upstream tree stores these sources (including generated payloads)
+# with CRLF in Git. Keep those exact bytes and count CR as part of the EOL.
+[attr]windows-source -text whitespace=cr-at-eol
+README*.md                                  windows-source
+modules/skin_soften/*                       windows-source
+modules/soft_focus/*                        windows-source
+src/zfc_extensions/features/gyro/*payload.py windows-source
+src/zfc_extensions/features/menu/framework.py windows-source
+src/zfc_extensions/features/menu/tab.py      windows-source
+src/zfc_extensions/features/menu/ui.py       windows-source
+src/zfc_extensions/features/photo/*payload.py windows-source
+src/zfc_extensions/features/photo/photo_lut.py windows-source
+src/zfc_extensions/features/photo/photo_lut_hud.py windows-source
+src/zfc_extensions/features/photo/photo_lut_popup.py windows-source
+src/zfc_extensions/host/photo_lut.py         windows-source
