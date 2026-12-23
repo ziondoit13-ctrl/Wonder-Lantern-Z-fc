@@ -58,6 +58,7 @@
  * calibration (0.5 s windows, < 2 dps spread or the stillest of 3, then a ~3 s
  * EMA while still) and WL-GYROZ.CFG (same record, shared with gyro-evr). */
 #include "zfc_research.h"
+#include "../file_io.h"
 
 typedef void *(*pool_alloc_fn)(uint32_t size, uint32_t flags);
 #define POOL_ALLOC ((pool_alloc_fn)0x1020DA75u)
@@ -70,7 +71,6 @@ typedef int32_t (*bus_xfer_fn)(uint32_t bus, void *xfer);
 typedef int32_t (*range_fn)(uint32_t addr, uint32_t len, uint32_t op, uint32_t scope);
 #define RANGE_SERVICE ((range_fn)0x10035AACu)      /* ARM mode: even address */
 #define IMU_HOOK_CELL ((volatile uint32_t *)0xC183661Cu)
-typedef int32_t (*fs_write_fn)(int32_t fd, const void *buf, uint32_t len, uint32_t *done);
 #define IMU_ADDR 0x68
 enum { R_FIFO_CFG = 0x16, R_FIFO_COUNT = 0x2E, R_FIFO_DATA = 0x30, R_SPR = 0x4B,
        R_INTF0 = 0x4C, R_PWR = 0x4E, R_GCFG = 0x4F, R_FIFO_CFG1 = 0x5F, R_WHOAMI = 0x75 };

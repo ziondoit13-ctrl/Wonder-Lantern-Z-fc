@@ -47,14 +47,13 @@
  * 0.4 s), gone 1.5 s after it stops. The allowed range is the bright part of the scale.
  */
 #include <stdint.h>
+#include "../file_io.h"
 
 #define STATE_CELL ((volatile uint32_t *)0xC1836610u)   /* v83: +0x18 of page-0 record 0xC1832D24; +0x10 / +0x14 are the menu framework's block and lock */
 #define POOL_ALLOC ((void *(*)(uint32_t, uint32_t))0x1020DA75u)
 #define POOL_FREE ((uint32_t (*)(void *))0x1020DA87u)          /* the module host's release (0x10211F5E) */
 #define FS_OPEN ((int32_t (*)(const char *, uint32_t, uint32_t))0x102C63D5u)   /* raw open(path, flags, mode) */
 #define FS_TRUNC_WRITE 0x301u               /* the stock settings save's flags (0x1033820A via 0x103382A2): write, create, truncate */
-#define FS_READ ((int32_t (*)(int32_t, void *, uint32_t, uint32_t *))0x102C644Bu)
-#define FS_WRITE ((int32_t (*)(int32_t, const void *, uint32_t, uint32_t *))0x102C647Bu)
 #define FS_CLOSE ((int32_t (*)(int32_t))0x102C63FFu)
 #define RECT ((void (*)(const int32_t *))0x1046E371u)        /* x, y up, w, h, rgba, 0, 0 */
 #define VG_GETI ((int32_t (*)(int32_t))0x10509915u)
@@ -129,13 +128,11 @@ static const char PATH[] = "A:\\WL-FOCUS.CFG";
 static void load(struct state *s)
 {
     struct file f;
-    uint32_t got = 0;
     s->f.magic = MAGIC; s->f.on = 1;
     int32_t fd = FS_OPEN(PATH, 0, 0);
     if (fd < 0) return;
-    int32_t r = FS_READ(fd, &f, sizeof(f), &got);
-    FS_CLOSE(fd);
-    if (r == 0 && got == sizeof(f) && f.magic == MAGIC && f.on <= 1u && f.check == check_of(&f)) s->f = f;
+    int ok = wl_read_exact(fd, &f, sizeof(f));
+    if (FS_CLOSE(fd) == 0 && ok && f.magic == MAGIC && f.on <= 1u && f.check == check_of(&f)) s->f = f;
 }
 
 static int save(struct state *s)
@@ -143,9 +140,8 @@ static int save(struct state *s)
     s->f.magic = MAGIC; s->f.check = check_of(&s->f);
     int32_t fd = FS_OPEN(PATH, FS_TRUNC_WRITE, 0);
     if (fd < 0) return 0;
-    uint32_t done = 0;
-    int32_t r = FS_WRITE(fd, &s->f, sizeof(s->f), &done);
-    return FS_CLOSE(fd) == 0 && r == 0 && done == sizeof(s->f);
+    int ok = wl_write_all(fd, &s->f, sizeof(s->f), 0);
+    return FS_CLOSE(fd) == 0 && ok;
 }
 
 /* The state, loaded on first use (0 when not loaded yet / no memory). fl_drive never

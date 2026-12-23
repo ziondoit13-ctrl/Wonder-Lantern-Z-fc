@@ -10,7 +10,6 @@ typedef uint32_t (*gz_close_fn)(void *st);
 #define GZ_OPEN  ((gz_open_fn)0x103370B3u)
 #define GZ_READ  ((gz_read_fn)0x10337225u)
 #define GZ_CLOSE ((gz_close_fn)0x1033713Fu)
-#define GZ_WRITE_RAW ((fs_write_fn)0x102C647Bu)
 static const char GZ_PATH[] = "A:\\WL-GYROZ.CFG";
 
 static void gz_start(uint32_t *st)
@@ -38,12 +37,11 @@ static int gz_load(int32_t b[3])
 
 static int gz_save(const int32_t b[3])
 {
-    uint32_t st[12], rec[5], done = 0;
+    uint32_t st[12], rec[5];
     rec[0] = GZ_MAGIC; rec[1] = (uint32_t)b[0]; rec[2] = (uint32_t)b[1]; rec[3] = (uint32_t)b[2];
     rec[4] = ~(rec[0] ^ rec[1] ^ rec[2] ^ rec[3]);
     gz_start(st);
     if (GZ_OPEN(st, 0x301, 0) != GZ_SUCCESS) return 0;
-    int32_t w = GZ_WRITE_RAW((int32_t)st[2], rec, 20, &done);
-    uint32_t c = GZ_CLOSE(st);
-    return w == 0 && done == 20 && c == GZ_SUCCESS;
+    int ok = wl_write_all((int32_t)st[2], rec, sizeof rec, 0);
+    return GZ_CLOSE(st) == GZ_SUCCESS && ok;
 }

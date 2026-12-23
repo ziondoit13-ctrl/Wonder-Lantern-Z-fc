@@ -152,13 +152,10 @@ static struct { uint32_t lo, hi; uint16_t focal, tv; } FQ[FQ_N];
 /* The stock file service (0x102C88D0: a request of op at +0x9C, waited for; the
  * calls as 0x10595570 makes them: open, seek to the end and back, read, close) */
 typedef int32_t (*zf_open_fn)(const char *path, uint32_t flags, uint32_t attr);
-typedef int32_t (*zf_rw_fn)(int32_t fd, void *buf, uint32_t len, uint32_t *done);
 typedef int32_t (*zf_seek_fn)(int32_t fd, uint32_t unused, uint64_t off, uint32_t whence, uint64_t *pos);
 typedef int32_t (*zf_fd_fn)(int32_t fd);
 typedef int32_t (*zf_path_fn)(const char *path);
 #define ZF_OPEN   ((zf_open_fn)0x102C63D5u)   /* op 5: fd >= 0 */
-#define ZF_READ   ((zf_rw_fn)0x102C644Bu)     /* op 8: >= 0 */
-#define ZF_WRITE  ((zf_rw_fn)0x102C647Bu)     /* op 9: 0 */
 #define ZF_SEEK   ((zf_seek_fn)0x102C64D7u)   /* op 11, 64-bit: != 0, *pos = the new position */
 #define ZF_CLOSE  ((zf_fd_fn)0x102C63FFu)     /* op 6 */
 #define ZF_REMOVE ((zf_path_fn)0x102C655Bu)   /* op 15: 0 (0x103384A0) */
@@ -433,9 +430,8 @@ static void log_clean(const void *p, uint32_t n) { cache_op(p, n, CACHE_CLEAN); 
 
 static int f_write(int32_t fd, const void *buf, uint32_t n)
 {
-    uint32_t done = 0;
     log_clean(buf, n);
-    return ZF_WRITE(fd, (void *)buf, n, &done) == 0 && done == n;
+    return wl_write_all(fd, buf, n, 0);
 }
 
 /* Reads arrive by DMA and the stock file service does no cache maintenance for them
@@ -447,15 +443,15 @@ static int f_write(int32_t fd, const void *buf, uint32_t n)
 #define RD_BYTES 64u
 static int f_read(int32_t fd, void *buf, uint32_t n)
 {
-    uint32_t done = 0;
-    uint8_t *dst = (uint8_t *)buf;
-    int own = L.buf && dst >= L.buf && dst + n <= L.buf + LOG_BUF;
+    uint8_t *dst = buf;
+    uintptr_t off = (uintptr_t)dst - (uintptr_t)L.buf;
+    int own = L.buf && n <= LOG_BUF && off <= LOG_BUF - n;
     if (!own) {
         if (n > RD_BYTES || !L.rd) return 0;
         dst = L.rd;
     }
     cache_op(dst, n, CACHE_CLEAN);
-    int ok = ZF_READ(fd, dst, n, &done) >= 0 && done == n;
+    int ok = wl_read_exact(fd, dst, n);
     cache_op(dst, n, CACHE_INVALIDATE);
     if (ok && !own)
         for (uint32_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = dst[i];
@@ -747,7 +743,11 @@ static int child(int32_t fd, uint64_t from, uint64_t to, uint32_t type, uint64_t
     for (uint64_t at = from; at + 8u <= to;) {
         uint64_t s; uint32_t t, hs;
         if (!box_at(fd, at, &s, &t, &hs) || s > to - at) return 0;
-        if (t == type) { *off = at; *size = s; return 1; }
+        if (t == type) {
+            /* All field offsets in child boxes assume an 8-byte header. */
+            if (hs != 8u) return 0;
+            *off = at; *size = s; return 1;
+        }
         at += s;
     }
     return 0;
@@ -760,27 +760,27 @@ static int video_track(int32_t fd, uint64_t moov, uint64_t moov_size)
         uint64_t s, md, mds, o, os, st, sts; uint32_t t, hs;
         uint8_t b[24];
         if (!box_at(fd, at, &s, &t, &hs) || s > moov + moov_size - at) return 0;
-        if (t == FOURCC('t', 'r', 'a', 'k') && child(fd, at + 8u, at + s, FOURCC('m', 'd', 'i', 'a'), &md, &mds) &&
-            child(fd, md + 8u, md + mds, FOURCC('h', 'd', 'l', 'r'), &o, &os) && f_at(fd, o, b, 20, 0) &&
+        if (hs == 8u && t == FOURCC('t', 'r', 'a', 'k') && child(fd, at + 8u, at + s, FOURCC('m', 'd', 'i', 'a'), &md, &mds) &&
+            child(fd, md + 8u, md + mds, FOURCC('h', 'd', 'l', 'r'), &o, &os) && os >= 20u && f_at(fd, o, b, 20, 0) &&
             be32(b + 16) == FOURCC('v', 'i', 'd', 'e')) {
             /* the frame size (the recorder's width field read at the clip's end said
              * 1920 for 4K too, camera DSC_8178 / 8180 / 8192: C and readout were 1080p's) */
-            if (child(fd, at + 8u, at + s, FOURCC('t', 'k', 'h', 'd'), &o, &os) && f_at(fd, o + 8u, b, 4, 0)) {
+            if (child(fd, at + 8u, at + s, FOURCC('t', 'k', 'h', 'd'), &o, &os) && os >= 12u && f_at(fd, o + 8u, b, 4, 0)) {
                 uint64_t wo = o + (b[0] == 1u ? 96u : 84u);
                 if (wo + 8u <= o + os && f_at(fd, wo, b, 8, 0)) {
                     uint32_t w = be32(b) >> 16, h = be32(b + 4) >> 16;
                     if (w >= 640u && w <= 8192u && h >= 360u && h <= 8192u) { E.c.width = w; E.c.height = h; }
                 }
             }
-            if (!child(fd, md + 8u, md + mds, FOURCC('m', 'd', 'h', 'd'), &o, &os) || !f_at(fd, o, b, 24, 0) || b[8] != 0)
+            if (!child(fd, md + 8u, md + mds, FOURCC('m', 'd', 'h', 'd'), &o, &os) || os < 24u || !f_at(fd, o, b, 24, 0) || b[8] != 0)
                 return 0;
             E.vts = be32(b + 20);
             if (!child(fd, md + 8u, md + mds, FOURCC('m', 'i', 'n', 'f'), &o, &os) ||
                 !child(fd, o + 8u, o + os, FOURCC('s', 't', 'b', 'l'), &st, &sts)) return 0;
-            if (!child(fd, st + 8u, st + sts, FOURCC('s', 't', 't', 's'), &o, &os) || !f_at(fd, o, b, 24, 0) || !be32(b + 12))
+            if (!child(fd, st + 8u, st + sts, FOURCC('s', 't', 't', 's'), &o, &os) || os < 24u || !f_at(fd, o, b, 24, 0) || !be32(b + 12))
                 return 0;
             E.vdelta = be32(b + 20);
-            if (!child(fd, st + 8u, st + sts, FOURCC('s', 't', 's', 'z'), &o, &os) || !f_at(fd, o, b, 20, 0)) return 0;
+            if (!child(fd, st + 8u, st + sts, FOURCC('s', 't', 's', 'z'), &o, &os) || os < 20u || !f_at(fd, o, b, 20, 0)) return 0;
             E.nf = be32(b + 16);
             return E.vts && E.vdelta && E.nf;
         }
@@ -855,7 +855,7 @@ static int raw_next(struct rdr *d, struct raw *out)
     if (d->pos == d->len) {
         if (!d->left) return 0;
         uint32_t n = d->left > RBUF_BYTES ? RBUF_BYTES : (uint32_t)d->left;
-        if (!f_read(d->fd, L.buf + RBUF_AT, n)) { d->left = 0; return 0; }
+        if (n % RAW_BYTES || !f_read(d->fd, L.buf + RBUF_AT, n)) return -1;
         d->left -= n; d->len = n; d->pos = 0;
     }
     const struct raw *r = (const struct raw *)(L.buf + RBUF_AT + d->pos);
@@ -908,10 +908,10 @@ static int movfs_recording(void)
  * short included */
 static int m_write(int32_t fd, const void *buf, uint32_t n)
 {
-    uint32_t done = 0;
+    uint32_t done;
     log_clean(buf, n);
-    int ok = ZF_WRITE(fd, (void *)buf, n, &done) == 0 && done == n;
-    E.end += done <= n ? done : 0u;
+    int ok = wl_write_all(fd, buf, n, &done);
+    E.end += done;
     return ok;
 }
 
@@ -963,8 +963,9 @@ static void embed_abandon(int32_t fd)
  * so no broken track is left behind. */
 static uint32_t embed_start(void)
 {
+    if (E.temp_fail) return EM_TEMP;
     if (!E.n_last || !E.n0) return EM_NOFRAMES;
-    if (E.temp_fail || !E.raw_bytes) return EM_TEMP;
+    if (!E.raw_bytes || E.raw_bytes % RAW_BYTES) return EM_TEMP;
     int32_t fd = ZF_OPEN(E.mov, ZO_UPDATE, ATTR_ARCHIVE);
     if (fd < 0) return EM_NOFILE;
     int wrote = 0;
@@ -987,11 +988,13 @@ static uint32_t embed_start(void)
     {
         /* mvhd v0: duration at +24, next_track_ID at +104 (read into the buffer: the
          * IMU task's stack is the stock one); read only */
-        if (!f_at(fd, moov + 8u, b, 112, 0) || be32(b + 4) != FOURCC('m', 'v', 'h', 'd') || b[8] != 0) goto out;
+        if (moov_size < 116u || !f_at(fd, moov + 8u, b, 108, 0) ||
+            be32(b) < 108u || be32(b) > moov_size - 8u ||
+            be32(b + 4) != FOURCC('m', 'v', 'h', 'd') || b[8] != 0) goto out;
         E.next_id = be32(b + 104); E.movie_dur = be32(b + 24);
         r = EM_NOVIDEO;
         struct cfg *c = &E.c;
-        if (!video_track(fd, moov, moov_size)) goto out;
+        if (!video_track(fd, moov, moov_size) || E.nf > size || E.n_last < E.n0) goto out;
         c->readout_us = c->width >= 3840u ? 21000u : 9000u;        /* Gyroflow's Z30 readout times */
         /* the capture period */
         uint32_t nd = E.n_last - E.n0 + 1u, ratio = (E.nf + nd / 2u) / nd;
@@ -1000,6 +1003,7 @@ static uint32_t embed_start(void)
         double file_us = 1000000.0 * (double)E.vdelta / (double)E.vts;
         double cap = E.disp_us > 0.0 ? E.disp_us / (double)ratio : file_us;
         if (cap < 4000.0 || cap > 50000.0) cap = file_us;
+        if (cap < 4000.0 || cap > 50000.0) goto out;
         c->ratio = ratio; c->cap_us = cap; c->nf = E.nf; c->vts = E.vts; c->vdelta = E.vdelta;
         c->c_us = readout_centre(c->width, cap);
         c->slot = cap > 25000.0 ? 640u : cap > 12000.0 ? 512u : 384u;
@@ -1026,7 +1030,9 @@ static uint32_t embed_start(void)
         r = EM_TEMP;                                  /* nothing written before the temp file reads */
         int32_t tfd = ZF_OPEN(E.tmp, ZO_READ, ATTR_ARCHIVE);
         if (tfd < 0) goto out;
-        ZF_CLOSE(tfd);
+        uint64_t raw_size = 0;
+        int valid = ZF_SEEK(tfd, 0, 0, 2, &raw_size) && raw_size == E.raw_bytes;
+        if (ZF_CLOSE(tfd) != 0 || !valid) goto out;
         r = EM_IO;
         uint8_t h[16];
         wbe32(h, 1); wbe32(h + 4, FOURCC('m', 'd', 'a', 't')); wbe32(h + 8, (uint32_t)((16u + data) >> 32));
@@ -1093,7 +1099,12 @@ static uint32_t embed_frames(int last)
             uint64_t hi = E.t1 + (uint64_t)(cdel + (double)k * cap + half);
             uint32_t nwin = 0;
             for (;;) {
-                if (!E.have) { if (!raw_next(&d, &E.nx)) break; E.have = 1; }
+                if (!E.have) {
+                    int next = raw_next(&d, &E.nx);
+                    if (next < 0) { r = EM_TEMP; goto out; }
+                    if (!next) break;
+                    E.have = 1;
+                }
                 if (E.nx.hi & RAW_LENS) {
                     if (E.focal_src == FS_LIVE || E.exp_src == FS_LIVE) {
                         if (E.fq_h - E.fq_t == FQ_N) lens_pop();
@@ -1147,7 +1158,10 @@ static uint32_t embed_frames(int last)
         build_trak(b + 8, E.next_id, E.movie_dur, E.data_off);
         if (!m_write(E.mfd, b, 8u + E.trak)) goto out;
         /* the close records the new length; the file must have kept it */
-        ZF_CLOSE(E.mfd); writing = 0;
+        int32_t closed = ZF_CLOSE(E.mfd);
+        E.mfd = -1;
+        if (closed != 0) goto out;
+        writing = 0;
         E.mfd = ZF_OPEN(E.mov, ZO_READ, ATTR_ARCHIVE);
         uint64_t now_size = 0;
         if (E.mfd < 0 || !ZF_SEEK(E.mfd, 0, 0, 2, &now_size) || now_size != E.total) goto out;
@@ -1363,7 +1377,10 @@ static void log_close(uint64_t now)
 {
     frames_take();
     if (L.cal) cal_window(1);
-    if (L.fd >= 0) { log_flush(); ZF_CLOSE(L.fd); L.fd = -1; }
+    if (L.fd >= 0 && log_flush()) {    /* log_flush closes on error */
+        if (ZF_CLOSE(L.fd) != 0) L.fails++;
+        L.fd = -1;
+    }
     /* this clip takes the older entry: if that one still waits, now or never */
     if (Ep[En ^ 1u].pending) { Ecur = &Ep[En ^ 1u]; embed_run(now, 1); }
     if (Ep[En].pending) Ep[En].deadline = now + EMBED_WAIT_US;   /* counts from the last stop */
@@ -1402,7 +1419,7 @@ static void log_close(uint64_t now)
         uint32_t fs = L.acc_cfg >> 5;                            /* ACCEL_FS_SEL 0 +-16 g ... 3 +-2 g */
         c->ascale = L.acc_on ? 9.80665f / (float)(2048u << (fs > 3u ? 0u : fs)) : 0.0f;
     }
-    E.raw_bytes = L.bytes; E.temp_fail = L.fails && !L.bytes; E.focal0 = L.focal_first; E.tv0 = L.tv_first;
+    E.raw_bytes = L.bytes; E.temp_fail = L.fails != 0; E.focal0 = L.focal_first; E.tv0 = L.tv_first;
     E.nf = E.vts = E.vdelta = E.trak = E.tries = E.ms = E.rows = E.cut = 0; E.mov_size = 0;
     E.result = EM_NONE; E.pending = 1; E.deadline = now + EMBED_WAIT_US;
     E.mfd = -1; E.phase = 0; E.suspends = 0; E.tag_focal = 0; E.focal_src = FS_NONE;

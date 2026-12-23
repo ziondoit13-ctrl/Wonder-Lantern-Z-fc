@@ -20,6 +20,7 @@
  * reaches the hardware, its direction, and the clamp. Power off disarms.
  */
 #include "zfc_research.h"
+#include "../file_io.h"
 
 typedef void *(*pool_alloc_fn)(uint32_t size, uint32_t flags);
 #define POOL_ALLOC ((pool_alloc_fn)0x1020DA75u)
@@ -31,8 +32,6 @@ typedef int32_t (*bus_xfer_fn)(uint32_t bus, void *xfer);
 #define IMU_ROOT  ((volatile uint8_t *)0xC1807DDCu)
 typedef int32_t (*fs_open_fn)(const char *path, uint32_t flags);
 #define FS_OPEN   ((fs_open_fn)0x102C650Du)
-typedef int32_t (*fs_write_fn)(int32_t fd, const void *buf, uint32_t len, uint32_t *done);
-#define FS_WRITE  ((fs_write_fn)0x102C647Bu)
 typedef int32_t (*fs_close_fn)(int32_t fd);
 #define FS_CLOSE  ((fs_close_fn)0x102C63FFu)
 typedef int32_t (*range_fn)(uint32_t addr, uint32_t len, uint32_t op, uint32_t scope);
@@ -1185,10 +1184,9 @@ static uint32_t arm(const struct z30_module_api *api, struct context *c)
 static int write_all(int32_t fd, const uint8_t *p, uint32_t n)
 {
     while (n) {
-        uint32_t chunk = n > 65536u ? 65536u : n, done = 0;
-        FS_WRITE(fd, p, chunk, &done);
-        if (done == 0 || done > chunk) return 0;
-        p += done; n -= done;
+        uint32_t chunk = n > 65536u ? 65536u : n;
+        if (!wl_write_all(fd, p, chunk, 0)) return 0;
+        p += chunk; n -= chunk;
     }
     return 1;
 }
