@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
-"""Direct-capture Photo LUT on Z30 before the stock JPEG encoder (0x10096F7E).
+"""Direct-capture Photo LUT on Nikon Z fc C 1.81 before the stock JPEG encoder.
 
-Ports the 64 MiB pre-expanded YUV 3D LUT (.YF4) lookup architecture from
-WonderLantern Z6-Testflight onto Z30's verified pre-JPEG encode gateway:
-  - Runs BEFORE film-grain and date-stamp when combined on 0x10096F7E.
-  - Allocates one reusable 64 MiB buffer from Z30's 845 MiB image pool
-    (0x100CC1EE) and streams A:\\ZFC\\LUT\\LUT1..4.YF4 in 256 KiB chunks.
+The full-domain .YF4 LUT is shared with Wonder Lantern Z6-Testflight.
+  - Runs before film grain and date stamp at 0x10096F7E.
+  - Streams A:\\ZFC\\LUT\\LUT01..16.YF4 in 256 KiB chunks. Falls back to
+    reduced 16 or 4 MiB chroma tables if a 64 MiB allocation is unavailable.
   - Hooks stock pool deactivation 0x100CC3EC to automatically release the
     64 MiB lease before mode switches (Photo <-> Video <-> Playback) so
     teardown never blocks and stale pool pointers are never dereferenced.
@@ -464,11 +463,11 @@ def _check_pages_asm():
         'cp_super:and r1,r0,#0xff000000;bic r2,r7,#0xff000000;bic r2,r2,#0x00000ff0;bic r2,r2,#0xf;orr r1,r1,r2;'
         'cp_pa:cmp r1,r7;bne cp_bad_trans;'
         'ubfx r1,r0,#4,#3;cmp r1,#1;beq cp_bad_mem;cmp r1,#3;beq cp_bad_mem;'
-        'ubfx r2,r0,#2,#2;orr r1,r1,r2;cmp r1,#0;it ne;movne r8,#2;'
+        'ubfx r2,r0,#2,#2;orrs r1,r1,r2;beq cp_next;movs r8,#2;cp_next:'
         # Supersection (PAR bit 1): all 16 MiB share the same PA and attributes; skip to next 16 MiB boundary.
         'tst r0,#2;beq cp_step_4k;'
-        'and r7,r7,#0xff000000;add r7,r7,#0x01000000;b cp_loop;'
-        'cp_step_4k:add r7,r7,#0x1000;b cp_loop;'
+        'and r7,r7,#0xff000000;adds r7,r7,#0x01000000;bcc cp_loop;b cp_done;'
+        'cp_step_4k:adds r7,r7,#0x1000;bcc cp_loop;'
         'cp_done:mov r0,r8;pop {r4-r9,pc};'
         'cp_bad_mode:movs r0,#0;pop {r4-r9,pc};'
         'cp_bad_trans:movw r0,#0x100;pop {r4-r9,pc};'
@@ -769,14 +768,24 @@ def _apply_nv12_src():
     )
 
 
+def _check_yf4_header(base, fail):
+    """Use the same v1 header contract for slot discovery and full capture."""
+    return (
+        f'ldr r0,[{base},#0];{c("r1", YF4_MAGIC)}cmp r0,r1;bne {fail};'
+        f'ldr r0,[{base},#4];cmp r0,#1;bne {fail};'
+        f'ldr r0,[{base},#8];cmp r0,#{YF4_HEADER_BYTES};bne {fail};'
+        f'ldr r0,[{base},#12];cmp r0,#{YF4_PAYLOAD_BYTES};bne {fail};'
+    )
+
+
 def _pool_and_load_asm(mipu_buf):
     """plut_release_pool(r0=state) and plut_ensure_loaded(r0=state, r1=slot) -> 1 or error."""
     return (
         'plut_release_pool:push {r3-r5,lr};mov r4,r0;'
-        f'ldr r5,[r4,#{ST_WRAPPER}];cmp r5,#0;beq rel_done;'
+        f'ldr r5,[r4,#{ST_WRAPPER}];'
         f'ldr r1,[r4,#{ST_POOL_IDX}];movs r2,#0;'
         f'str r2,[r4,#{ST_WRAPPER}];str r2,[r4,#{ST_TABLE}];str r2,[r4,#{ST_LOADED_SLOT}];'
-        f'dmb sy;mov r0,r5;{n(POOL_FREE)}'
+        f'dmb sy;cmp r5,#0;beq rel_done;mov r0,r5;{n(POOL_FREE)}'
         'rel_done:pop {r3-r5,pc};'
 
         'plut_ensure_loaded:push {r4-r11,lr};sub sp,#548;'
@@ -804,7 +813,7 @@ def _pool_and_load_asm(mipu_buf):
         f'{c("r3", POOL_DRAM_LO)}cmp r6,r3;blo bad_range;'
         f'{c("r3", POOL_DRAM_HI)}ldr r2,[sp,#532];subs r3,r3,r2;cmp r6,r3;bhi bad_range;'
         'tst r6,#0x3f;bne bad_range;'
-        'mov r0,r6;add r1,r0,#0x1000;movs r2,#0;bl plut_check_pages;'
+        'mov r0,r6;add r1,r0,r2;movs r2,#0;bl plut_check_pages;'
         'cmp r0,#2;bne bad_page;'
         f'ldr r0,[sp,#528];str r0,[r4,#{ST_SHIFT}];'
         f'str r8,[r4,#{ST_WRAPPER}];str r7,[r4,#{ST_POOL_IDX}];str r6,[r4,#{ST_TABLE}];dmb sy;'
@@ -821,25 +830,25 @@ def _pool_and_load_asm(mipu_buf):
         f'movs r0,#0;str r0,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r9,[r0];'
         'mov r0,r5;bl plut_open_slot;'
-        f'mov r8,r0;cmp r8,#0;bge open_ok;movs r0,#{R_FS_OPEN};b load_exit;'
+        f'mov r8,r0;cmp r8,#0;bge open_ok;movs r0,#{R_FS_OPEN};b load_free;'
         'open_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#2;add r3,sp,#536;{n(FS_SEEK)}'
-        f'ldr r0,[sp,#536];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;beq size_ok;'
-        f'mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_SIZE};b load_exit;'
+        f'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;beq size_ok;'
+        f'bad_size:mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_SIZE};b load_free;'
         'size_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#0;add r3,sp,#536;{n(FS_SEEK)}'
+        'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];cmp r0,#0;bne read_fail;'
         # Read 512-byte header into 64B-aligned pool buffer r6 with cache maintenance (FS_READ uses DMA!),
         # then extract optional 'MP01' MIPU preview block at +0x60 before streaming the 64 MiB payload.
         f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
         f'movs r0,#0;str r0,[sp,#536];mov r0,r8;mov r1,r6;movw r2,#{YF4_HEADER_BYTES};add r3,sp,#536;{n(FS_READ)}'
         f'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];cmp r0,#{YF4_HEADER_BYTES};bne read_fail;'
         f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'{c("r2", mipu_buf)}movs r0,#0;str r0,[r2,#0];dmb sy;'
-        f'ldr r0,[r6,#{MIPU_BLOCK_OFFSET}];{c("r1", MIPU_MAGIC)}cmp r0,r1;bne no_mipu_hdr;'
-        f'add r0,r6,#{MIPU_BLOCK_OFFSET + 4};adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
+        + _check_yf4_header('r6', 'bad_size') +
+        # Stage the optional preview in the existing stack scratch area. A failed
+        # or superseded read must not publish a partially loaded slot to Live View.
+        f'add r0,r6,#{MIPU_BLOCK_OFFSET};mov r1,sp;movs r3,#{MIPU_TOTAL_BYTES // 4};'
         'mipu_cp:ldr r7,[r0],#4;str r7,[r1],#4;subs r3,#1;bne mipu_cp;'
-        f'dmb sy;{c("r0", MIPU_MAGIC)}str r0,[r2,#0];dmb sy;'
-        'no_mipu_hdr:'
         # Stream 64 MiB payload in 256 KiB chunks directly into image-pool buffer r6.
         f'ldr r0,[r4,#{ST_SHIFT}];cmp r0,#0;bne small_load;'
         'movs r7,#0;'
@@ -867,17 +876,26 @@ def _pool_and_load_asm(mipu_buf):
         'ldr r2,[sp,#520];mov.w r3,#256;lsrs r3,r3,r2;str r3,[sp,#512];'
         'mov.w r12,#1024;lsl r12,r12,r2;ldr r0,[sp,#516];ldr r1,[sp,#524];'
         'sl_row:mov r2,r0;add r0,r0,r12;add r3,r2,#1024;'
-        'sl_word:ldmia r2!,{r6,r10,r11,lr};stmia r1!,{r6,r10,r11,lr};cmp r2,r3;blo sl_word;'
+        # One complete 64-byte cache line per loop. Each selected row is 1024 bytes.
+        'sl_word:' + 'ldmia r2!,{r6,r10,r11,lr};stmia r1!,{r6,r10,r11,lr};' * 4 +
+        'cmp r2,r3;blo sl_word;'
         'ldr r3,[sp,#512];subs r3,#1;str r3,[sp,#512];bne sl_row;'
         'str r1,[sp,#524];adds r7,#1;'
         f'tst r7,#15;bne sl_plane;movs r0,#1;{n(RTOS_SLEEP)}b sl_plane;'
 
         'chunks_done:'
         f'mov r0,r8;{n(FS_CLOSE)}'
-        f'dmb sy;str r5,[r4,#{ST_LOADED_SLOT}];'
+        f'ldr r0,[r4,#{ST_SLOT}];cmp r0,r5;bne no_mipu_hdr;'
+        f'{c("r2", mipu_buf)}movs r0,#0;str r0,[r2];dmb sy;'
+        f'ldr r0,[sp];{c("r1", MIPU_MAGIC)}cmp r0,r1;bne no_mipu_hdr;'
+        f'add r0,sp,#4;adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
+        'mipu_publish:ldr r7,[r0],#4;str r7,[r1],#4;subs r3,#1;bne mipu_publish;'
+        f'dmb sy;{c("r0", MIPU_MAGIC)}str r0,[r2];'
+        f'no_mipu_hdr:dmb sy;str r5,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];subs r0,r0,r9;str r0,[r4,#{ST_LOAD_MS}];'
         'load_ok:movs r0,#1;b load_exit;'
         f'read_fail:mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
+        'load_free:mov r10,r0;mov r0,r4;bl plut_release_pool;mov r0,r10;'
         'load_exit:add sp,#548;pop {r4-r11,pc};'
     )
 
@@ -971,7 +989,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'mov r9,r0;mov r0,r7;{n(FS_CLOSE)}'
         f'cmp r9,#0;bne sc_empty;ldr r0,[sp,#0];cmp r0,#{YF4_HEADER_BYTES};bne sc_empty;'
         f'mov r0,r8;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'ldr r0,[r8,#0];{c("r1", YF4_MAGIC)}cmp r0,r1;bne sc_empty;'
+        + _check_yf4_header('r8', 'sc_empty') +
         # Valid YF4 header: copy up to 31 printable ASCII chars from +48..+78 into entry+4.
         'movs r9,#1;add r0,r8,#48;adds r1,r6,#4;movs r2,#0;'
         'sc_ncp:ldrb r3,[r0,r2];cmp r3,#0;beq sc_nend;'
@@ -995,7 +1013,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'sc_empty:{c("r0", empty_str)}adds r1,r6,#4;movs r2,#0;'
         'sc_ecp:ldrb r3,[r0,r2];strb r3,[r1,r2];adds r2,#1;cmp r3,#0;bne sc_ecp;'
         'sc_next:adds r5,#1;b sc_loop;'
-        'sc_done:lsls r0,r10,#8;orr r0,r0,#1;str r0,[r4,#0];dmb sy;mov r0,r10;'
+        'sc_done:lsls r0,r10,#8;orr r0,r0,#1;dmb sy;str r0,[r4,#0];mov r0,r10;'
         'sc_ret:add sp,#16;pop {r4-r10,pc};'
 
         # plut_apply_preview(r0=state, r1=slot, r2=flags) -> r0=1 if applied/OFF, 0 if empty/invalid.
@@ -1056,9 +1074,10 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
 
         # plut_next_slot(r0=cur_slot, r1=delta) -> r0=next_slot (skips empty slots when any exist).
         # Never scans SD on UI task: an unscanned cache steps 0..16 without card I/O.
-        'plut_next_slot:push {r3-r7,lr};mov r4,r0;movs r5,#1;cmp r1,#0;it lt;mvnlt r5,#0;'
-        f'{c("r6", cache_addr)}ldr r0,[r6,#0];tst r0,#1;it eq;moveq r0,#0;'
-        f'ns_ready:lsrs r7,r0,#8;movs r2,#{LUT_SLOTS + 1};'
+        'plut_next_slot:push {r3-r7,lr};mov r4,r0;asrs r5,r1,#31;orr r5,r5,#1;'
+        f'{c("r6", cache_addr)}ldr r0,[r6,#0];and r7,r0,#1;'
+        'cmp r7,#0;beq ns_ready;lsrs r0,r0,#8;bne ns_ready;movs r4,#0;b ns_done;'
+        f'ns_ready:movs r2,#{LUT_SLOTS + 1};'
         'ns_step:adds r4,r4,r5;'
         f'cmp r4,#0;it lt;movlt r4,#{LUT_SLOTS};'
         f'cmp r4,#{LUT_SLOTS};it gt;movgt r4,#0;'
@@ -1281,38 +1300,35 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
     )
 
 
-def _boot_preview_asm(ensure, plut_get, scan_fn, open_slot_fn, hdr_buf, mipu_buf, stock_snap):
+def _boot_preview_asm(ensure, plut_get, scan_fn, cache_addr, mipu_buf, stock_snap):
     """Load-time (loader task): populate the 16-slot LUT header cache once at boot so UI/i-menu
     lookups never touch the SD card, and if a LUT is selected load its MP01/HS01 preview."""
     return (
-        'push {r4-r8,lr};sub sp,#16;'
+        'push {r4-r8,lr};'
         f'{n(ensure)}cmp r0,#0;beq boot_done;'
         f'movs r0,#0;{n(scan_fn)}'
         f'{n(plut_get)}cmp r0,#0;beq boot_done;'
         f'ldr r5,[r0,#{ST_SLOT}];cmp r5,#0;beq boot_done;cmp r5,#{LUT_SLOTS};bhi boot_done;'
-        f'mov r0,r5;{n(open_slot_fn)}mov r8,r0;cmp r8,#0;blt boot_done;'
-        f'{c("r6", hdr_buf)}mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'movs r0,#0;str r0,[sp,#0];mov r0,r8;mov r1,r6;movw r2,#{YF4_HEADER_BYTES};mov r3,sp;{n(FS_READ)}'
-        f'mov r7,r0;mov r0,r8;{n(FS_CLOSE)}'
-        f'cmp r7,#0;bne boot_done;ldr r0,[sp,#0];cmp r0,#{YF4_HEADER_BYTES};bne boot_done;'
-        f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'ldr r0,[r6,#{MIPU_BLOCK_OFFSET}];{c("r1", MIPU_MAGIC)}cmp r0,r1;bne boot_done;'
+        # Reuse the header just read by the scan. +36 holds MP01 after the flags and title.
+        f'{c("r6", cache_addr)}ldr r0,[r6];and r0,r0,#3;cmp r0,#1;bne boot_done;dmb sy;'
+        f'subs r0,r5,#1;movw r1,#{CACHE_ENTRY_BYTES};mla r6,r0,r1,r6;adds r6,#4;'
+        'ldr r0,[r6];tst r0,#2;beq boot_done;'
         f'{c("r2", mipu_buf)}movs r0,#0;str r0,[r2,#0];dmb sy;'
-        f'add r0,r6,#{MIPU_BLOCK_OFFSET + 4};adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
+        f'adds r0,r6,#40;adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
         'boot_cp:ldr r7,[r0],#4;str r7,[r1],#4;subs r3,#1;bne boot_cp;'
         f'dmb sy;{c("r0", MIPU_MAGIC)}str r0,[r2,#0];dmb sy;'
         f'{c("r4", stock_snap)}ldr r0,[r4,#{SNAP_GEN}];adds r0,#1;str r0,[r4,#{SNAP_GEN}];'
         f'{c("r1", stock_snap + STOCK_SNAP_BYTES)}str r0,[r1,#{SNAP_GEN}];dmb sy;'
-        # Only nudge Picture Control (0x0526) when stock TONE has not been snapped yet AND
+        # Only nudge Picture Control (0x0516) when stock TONE has not been snapped yet AND
         # the camera is settled in live view (VG_UI_PHASE in {1, 2}, VG_VIEW_KIND == 0).
         f'ldr r0,[r4,#{SNAP_FLAGS}];tst r0,#1;bne boot_done;'
         f'{c("r0", VG_UI_PHASE)}ldrb r0,[r0];cmp r0,#1;beq boot_ph_ok;cmp r0,#2;bne boot_done;'
         f'boot_ph_ok:{c("r0", VG_VIEW_KIND)}ldrb r0,[r0];cmp r0,#0;bne boot_done;'
-        f'{c("r0", PICTURE_CONTROL_KEY)}{n(PROP_GET)}mov r6,r0;'
+        f'{c("r0", PICTURE_CONTROL_KEY)}{n(PROP_GET)}mov r6,r0;cmp r6,#36;bhi boot_done;'
         f'movs r1,#1;cmp r6,#1;it eq;moveq r1,#2;{c("r0", PICTURE_CONTROL_KEY)}{n(PROP_SET)}'
         f'movs r0,#40;{n(RTOS_SLEEP)}'
         f'{c("r0", PICTURE_CONTROL_KEY)}mov r1,r6;{n(PROP_SET)}'
-        'boot_done:movs r0,#1;add sp,#16;pop {r4-r8,pc};'
+        'boot_done:movs r0,#1;pop {r4-r8,pc};'
     )
 
 
@@ -1375,6 +1391,7 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         'hook_clrex:clrex;b hook_out;'
 
         f'slot_active:cmp r8,#{LUT_SLOTS};bhi hook_out;'
+        'cmp r4,#0;beq hook_out;cmp r5,#0;beq hook_out;'
         f'ldr.w r0,[r5,#{INFO_FIELD}];cmp r0,#0;beq hook_out;'
         f'ldrb.w r1,[r0,#{KIND_OFFSET}];movs r9,#0;'
         f'{c("r0", SITE_MAIN)}cmp r6,r0;bne chk_second;'
@@ -1422,7 +1439,10 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         'cmp r11,#2;bne no_even_h;tst r3,#1;bne err_desc;'
         'no_even_h:ldr r0,[sp,#16];cmp r0,r2;blo err_desc;'
         'ldr r1,[sp,#20];cmp r1,r2;blo err_desc;'
-        'ldr r0,[r10,#20];str r0,[sp,#0];'           # yb
+        # Every row base, including the second row of an NV12 pair, must
+        # support aligned word bursts (or only halfword stores for a short tail).
+        'orr r3,r0,r1;tst r3,#1;bne err_desc;cmp r2,#32;blo stride_ok;tst r3,#2;bne err_desc;'
+        'stride_ok:ldr r0,[r10,#20];str r0,[sp,#0];'           # yb
         'ldr r1,[r10,#24];str r1,[sp,#4];'           # cb
         'cmp r0,#0;beq err_desc;cmp r1,#0;beq err_desc;'
         'orr r2,r0,r1;tst r2,#3;bne err_desc;'
@@ -1430,7 +1450,7 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         # Check Y plane pages via ATS1CPW and save plane span in [sp,#36].
         'ldr r0,[sp,#0];ldr r1,[sp,#12];subs r1,#1;ldr r2,[sp,#16];mla r1,r1,r2,r0;ldr r2,[sp,#8];add r1,r1,r2;'
         'cmp r1,r0;bls err_desc;subs r2,r1,r0;str r2,[sp,#36];'
-        'ldr r2,[sp,#4];cmp r2,r0;bls no_ov1;cmp r1,r2;bhi err_desc;'
+        'ldr r2,[sp,#4];cmp r2,r0;blo no_ov1;cmp r1,r2;bhi err_desc;'
         f'no_ov1:add r2,r7,#{ST_PAR};bl plut_check_pages;'
         'cmp r0,#0;beq err_mode;cmp r0,#0x100;beq err_trans;cmp r0,#0x200;beq err_mem;'
         'subs r0,#1;str r0,[sp,#28];'                # cached = (pages == 2)
@@ -1438,7 +1458,9 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         # Check UV plane pages via ATS1CPW and save plane span in [sp,#40].
         'ldr r0,[sp,#4];ldr r1,[sp,#12];cmp r11,#2;it eq;lsreq r1,r1,#1;'
         'subs r1,#1;ldr r2,[sp,#20];mla r1,r1,r2,r0;ldr r2,[sp,#8];add r1,r1,r2;'
-        'cmp r1,r0;bls err_desc;subs r2,r1,r0;str r2,[sp,#40];movs r2,#0;bl plut_check_pages;'
+        'cmp r1,r0;bls err_desc;subs r2,r1,r0;str r2,[sp,#40];'
+        'ldr r2,[sp,#0];cmp r0,r2;bhs no_ov2;cmp r1,r2;bhi err_desc;'
+        'no_ov2:movs r2,#0;bl plut_check_pages;'
         'cmp r0,#0;beq err_mode;cmp r0,#0x100;beq err_trans;cmp r0,#0x200;beq err_mem;'
         'cmp r0,#2;bne uv_cache_done;movs r0,#1;str r0,[sp,#28];'
 
@@ -1541,23 +1563,6 @@ def _teardown_gate_asm(get, state_offset, release_fn):
         'td_out:pop {r0-r3,r4,lr};'
         f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(0x100CC56C)}'
         f'.balign 4;ldr.w pc,[pc,#0];.word {POOL_TEARDOWN_RESUME | 1};'
-    )
-
-
-def _pool_listener_asm(get, state_offset, release_fn):
-    """Core pool listener(r0=pool_idx): the teardown gate's release logic without the stock prologue."""
-    return (
-        'push {r4,lr};mov r4,r0;'
-        f'{n(get)}cmp r0,#0;beq pl_out;'
-        f'{c("r1", state_offset)}add r1,r0,r1;'
-        f'ldr r2,[r1,#{ST_WRAPPER}];cmp r2,#0;beq pl_out;'
-        f'ldr r2,[r1,#{ST_POOL_IDX}];cmp r2,r4;bne pl_out;'
-        f'add r2,r1,#{ST_BUSY};ldrex r3,[r2];cmp r3,#0;bne pl_clrex;'
-        'movs r0,#1;strex r3,r0,[r2];cmp r3,#0;bne pl_out;dmb sy;'
-        f'push {{r1,r2}};mov r0,r1;{n(release_fn)}pop {{r1,r2}};'
-        'dmb sy;movs r0,#0;str r0,[r2];b pl_out;'
-        'pl_clrex:clrex;'
-        'pl_out:pop {r4,pc};'
     )
 
 
@@ -2034,28 +2039,20 @@ def add(plan, downstream=False):
     # Register flicker-free OpenVG HUD draw callback for ready_banner's 0x103BC608 hook.
     plan.overlay_draw_extras = list(getattr(plan, 'overlay_draw_extras', ())) + [tick_addr]
 
-    core_owned = False
-    if core_owned:
-        # Core owns 0x100CC3D2 / 0x100CC3EC and the 0x10096F7E gate: release as a Core pool listener.
-        td_addr = plan.address
-        plan.alloc(assemble(_pool_listener_asm(get, control['state_offset'], release_addr), td_addr,
-                            TEARDOWN_GATE_BYTES))
-        core_api.add_pool_listener(plan, td_addr)
-    else:
-        # Install automatic release gate at 0x100CC3D2 (is_pool_empty) and 0x100CC3EC (teardown).
-        emp_addr = plan.address
-        emp_code = assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), emp_addr,
-                            TEARDOWN_GATE_BYTES)
-        plan.alloc(emp_code)
-        plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
-                  'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
+    # Install automatic release gate at 0x100CC3D2 (is_pool_empty) and 0x100CC3EC (teardown).
+    emp_addr = plan.address
+    emp_code = assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), emp_addr,
+                        TEARDOWN_GATE_BYTES)
+    plan.alloc(emp_code)
+    plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
+              'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
 
-        td_addr = plan.address
-        td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), td_addr,
-                           TEARDOWN_GATE_BYTES)
-        plan.alloc(td_code)
-        plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
-                  'Photo LUT: release 64 MiB pool lease before mode-switch teardown', POOL_TEARDOWN_EXPECTED)
+    td_addr = plan.address
+    td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), td_addr,
+                       TEARDOWN_GATE_BYTES)
+    plan.alloc(td_code)
+    plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
+              'Photo LUT: release 64 MiB pool lease before mode-switch teardown', POOL_TEARDOWN_EXPECTED)
 
     info = dict(
         hook=hex(hook_addr | 1),
@@ -2072,7 +2069,7 @@ def add(plan, downstream=False):
         table_shifts=list(TABLE_SHIFTS),
         core_bytes=len(core_code),
         teardown_site=hex(POOL_TEARDOWN),
-        teardown_gate=hex(td_addr | 1) + (' (Core pool listener)' if core_owned else ''),
+        teardown_gate=hex(td_addr | 1),
         mipu_site=hex(MIPU_APPLY),
         mipu_gate=hex(mipu_addr | 1),
         mipu_buf=hex(mipu_buf),
@@ -2090,9 +2087,7 @@ def add(plan, downstream=False):
     plan.jpeg_encode_hooks = list(getattr(plan, 'jpeg_encode_hooks', ())) + [hook_addr]
     if log_append:
         info['log_append'] = hex(log_append | 1)
-    if core_owned:
-        info['gate'] = 'Core pre-JPEG bus (priority 30)'
-    elif not downstream:
+    if not downstream:
         gate_addr = plan.address
         gate_code = assemble(_gate_asm(plan.jpeg_encode_hooks), gate_addr, GATE_BYTES)
         plan.alloc(gate_code)
@@ -2104,9 +2099,8 @@ def add(plan, downstream=False):
     if is_card:
         # Card builds: at load, populate the 16-slot LUT title/preview cache on the loader task
         # so UI/i-menu lookups never open files, then load the active slot's preview.
-        open_addr = core_addr + ENTRY_OPEN
         boot = plan.alloc(bytes(BOOT_BYTES))
-        plan.put(boot, assemble(_boot_preview_asm(ensure, plut_get, scan_addr, open_addr, hdr_buf, mipu_buf, stock_snap), boot, BOOT_BYTES))
+        plan.put(boot, assemble(_boot_preview_asm(ensure, plut_get, scan_addr, cache_addr, mipu_buf, stock_snap), boot, BOOT_BYTES))
         plan.on_load(boot)
         info.update(boot_preview=hex(boot | 1), boot_buffer=hex(hdr_buf), slot_cache=hex(cache_addr),
                     stock_snap=hex(stock_snap), mipu_buf=hex(mipu_buf))

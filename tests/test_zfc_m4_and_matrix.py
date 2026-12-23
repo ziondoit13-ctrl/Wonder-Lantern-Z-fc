@@ -726,6 +726,8 @@ class TestZfcM4AndMatrix(unittest.TestCase):
 
         # Build a valid 512-byte YF4 header containing an MP01 MIPU preview block at +0x60
         hdr = bytearray(plut.YF4_HEADER_BYTES)
+        struct.pack_into("<4I", hdr, 0, plut.YF4_MAGIC, 1, plut.YF4_HEADER_BYTES, plut.YF4_PAYLOAD_BYTES)
+        uc.mem_write(state_addr + plut.ST_SLOT, struct.pack("<I", 1))
         struct.pack_into('<II', hdr, plut.MIPU_BLOCK_OFFSET, plut.MIPU_MAGIC, 0x12345678)
 
         def check_sp(u, name):
