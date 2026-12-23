@@ -11,8 +11,8 @@ only lighten, raising luma to a dim copy of the color and taking its chroma wher
 the frame is darker, then the digits themselves are drawn opaque. Both rules are
 projections, so drawing twice with the same date on the same planes gives the
 same pixels. The ARM core in
-features.date_stamp must match stamp_frame() byte for byte;
-tools/verify_date_stamp.py checks that in Unicorn.
+features.photo.date_stamp must match stamp_frame() byte for byte.
+See tests/test_date_stamp.py for the Unicorn comparison.
 """
 import struct
 
@@ -137,9 +137,11 @@ def font_table():
 
 
 def valid_date(date):
+    if date is None or len(date) < 5:
+        return False
     year, month, day, hour, minute = date[:5]
     return (2000 <= year <= 2099 and 1 <= month <= 12 and 1 <= day <= 31
-            and hour <= 23 and minute <= 59)
+            and 0 <= hour <= 23 and 0 <= minute <= 59)
 
 
 def stamp_text(date, mode):
@@ -182,15 +184,15 @@ def layout(width, height, text, glow=False, orientation=ORIENT_LANDSCAPE):
 
 def _fill(y_plane, c_plane, x, y, w, h, stride_y, stride_c, image_format, color):
     luma, cb, cr = color
+    y_run = bytes((luma,)) * w
     for row in range(y, y + h):
         start = row * stride_y + x
-        y_plane[start:start + w] = bytes((luma,)) * w
-        chroma_row = row >> 1 if image_format == 2 else row
-        first = x & ~1
-        last = (x + w + 1) & ~1
-        for pair in range(first, last, 2):
-            c_plane[chroma_row * stride_c + pair] = cb
-            c_plane[chroma_row * stride_c + pair + 1] = cr
+        y_plane[start:start + w] = y_run
+    first, last = x & ~1, (x + w + 1) & ~1
+    uv_run = bytes((cb, cr)) * ((last - first) // 2)
+    for row in range(y // image_format, (y + h + image_format - 1) // image_format):
+        start = row * stride_c
+        c_plane[start + first:start + last] = uv_run
 
 
 def _lighten(y_plane, c_plane, x, y, w, h, stride_y, stride_c, image_format, color):
@@ -215,7 +217,10 @@ def stamp_frame(y_plane, c_plane, width, height, stride_y, stride_c, image_forma
     """
     if mode not in FORMATS or image_format not in (1, 2) or not 0 <= style <= STYLE_MAX:
         return False
-    if not width or not height or stride_y < width or stride_c < width or not valid_date(date):
+    if width <= 0 or height <= 0 or width % 2 or height % image_format or not valid_date(date):
+        return False
+    if (stride_y < width or stride_c < width or len(y_plane) < (height - 1) * stride_y + width
+            or len(c_plane) < (height // image_format - 1) * stride_c + width):
         return False
     color, glow = style % GLOW_FLAG, bool(style & GLOW_FLAG)
     orientation = orientation if orientation in (ORIENT_CCW, ORIENT_CW) else ORIENT_LANDSCAPE
@@ -242,6 +247,9 @@ def stamp_frame(y_plane, c_plane, width, height, stride_y, stride_c, image_forma
         draw = _lighten if growth else _fill
         cursor = 0
         for glyph in text:
+            if glyph == SPACE:
+                cursor += ADVANCES[glyph]
+                continue
             for bit, x, y, w, h in PRIMITIVES:
                 if GLYPH_MASKS[glyph] >> bit & 1:
                     left, top = edge(cursor + x), edge(y)
