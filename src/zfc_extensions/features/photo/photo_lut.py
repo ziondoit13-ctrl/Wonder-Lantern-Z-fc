@@ -6,9 +6,9 @@ The full-domain .YF4 LUT is shared with Wonder Lantern Z6-Testflight.
   - Runs before film grain and date stamp at 0x10096F7E.
   - Streams A:\\ZFC\\LUT\\LUT01..16.YF4 in 256 KiB chunks. Falls back to
     reduced 16 or 4 MiB chroma tables if a 64 MiB allocation is unavailable.
-  - Hooks stock pool deactivation 0x100CC3EC to automatically release the
-    64 MiB lease before mode switches (Photo <-> Video <-> Playback) so
-    teardown never blocks and stale pool pointers are never dereferenced.
+  - Retires matching image-pool leases immediately when idle, or asks
+    the current capture to release them when the last cache clean ends.
+  - Only the card's OpenVG draw callback renders the optional LCD dialog.
   - Supports both NV16 (fmt=1, 4:2:2) and NV12 (fmt=2, 4:2:0) planes with
     ATS1CPW page validation and cacheable/non-cacheable row maintenance.
 """
@@ -109,7 +109,8 @@ ST_CALLS = 36
 ST_PAR = 40
 ST_SIZE = 44
 ST_SITE = 48
-ST_BUSY = 52
+ST_BUSY = 52          # 0 free, 1 owned, 3 owned with a release request
+RELEASE_PENDING = 3
 ST_LOAD_MS = 56
 ST_SHIFT = 60          # chroma bits dropped by the loaded table: 0 (64 MiB), 1 (16 MiB), 2 (4 MiB)
 ST_STRENGTH = 64       # LUT strength: 0=100%, 1=75%, 2=50%, 3=25%
@@ -702,7 +703,11 @@ def _pool_and_load_asm(mipu_buf):
         f'ldr r5,[r4,#{ST_WRAPPER}];'
         f'ldr r1,[r4,#{ST_POOL_IDX}];movs r2,#0;'
         f'str r2,[r4,#{ST_WRAPPER}];str r2,[r4,#{ST_TABLE}];str r2,[r4,#{ST_LOADED_SLOT}];'
-        f'dmb sy;cmp r5,#0;beq rel_done;mov r0,r5;{n(POOL_FREE)}'
+        # A deferred query has already resumed the camera's pool manager.
+        # Forget an inactive pool without submitting an obsolete wrapper.
+        f'dmb sy;cmp r5,#0;beq rel_done;ldr r0,[r4,#{ST_BUSY}];cmp r0,#{RELEASE_PENDING};bne rel_free;'
+        f'mov r0,r1;{n(POOL_INACTIVE)}cmp r0,#0;bne rel_done;ldr r1,[r4,#{ST_POOL_IDX}];'
+        f'rel_free:mov r0,r5;{n(POOL_FREE)}'
         'rel_done:pop {r3-r5,pc};'
 
         'plut_ensure_loaded:push {r4-r11,lr};sub sp,#548;'
@@ -724,7 +729,10 @@ def _pool_and_load_asm(mipu_buf):
         f'mov r0,r7;ldr r1,[sp,#532];{n(POOL_AVAIL)}cmp r0,#1;blo pool_next;'
         f'{c("r0", POOL_OWNER_TAG)}mov r1,r7;ldr r2,[sp,#532];{n(POOL_ALLOC)}'
         f'cmp r0,#0;bne got_wrapper;movs r9,#{R_POOL_ALLOC_NULL};b pool_next;'
-        'got_wrapper:mov r8,r0;ldr r1,[r8,#4];cmp r1,#0;beq bad_range;'
+        # Make the lease visible before the potentially long page walk. Publish
+        # its index before its wrapper so a gate cannot see a mismatched pair.
+        f'got_wrapper:mov r8,r0;str r7,[r4,#{ST_POOL_IDX}];dmb sy;str r8,[r4,#{ST_WRAPPER}];'
+        'ldr r1,[r8,#4];cmp r1,#0;beq bad_range;'
         'ldr r6,[r1,#0];ldr r2,[r1,#4];'
         'ldr r3,[sp,#532];cmp r2,r3;blo bad_range;'
         f'{c("r3", POOL_DRAM_LO)}cmp r6,r3;blo bad_range;'
@@ -733,14 +741,15 @@ def _pool_and_load_asm(mipu_buf):
         'mov r0,r6;add r1,r0,r2;movs r2,#0;bl plut_check_pages;'
         'cmp r0,#2;bne bad_page;'
         f'ldr r0,[sp,#528];str r0,[r4,#{ST_SHIFT}];'
-        f'str r8,[r4,#{ST_WRAPPER}];str r7,[r4,#{ST_POOL_IDX}];str r6,[r4,#{ST_TABLE}];dmb sy;'
+        f'str r6,[r4,#{ST_TABLE}];dmb sy;'
         'b do_sd_load;'
         f'bad_range:movs r9,#{R_POOL_RANGE};b free_try_next;'
         f'bad_page:movs r9,#{R_POOL_PAGE};'
-        f'free_try_next:mov r0,r8;mov r1,r7;{n(POOL_FREE)}'
+        'free_try_next:mov r0,r4;bl plut_release_pool;'
+        f'ldr r0,[r4,#{ST_BUSY}];cmp r0,#{RELEASE_PENDING};beq pool_stop;'
         'pool_next:adds r7,#1;b pool_scan;'
         f'pool_scan_fail:ldr r0,[sp,#528];adds r0,#1;str r0,[sp,#528];cmp r0,#{len(TABLE_SHIFTS)};blo tier_loop;'
-        'mov r0,r9;b load_exit;'
+        'pool_stop:mov r0,r9;b load_exit;'
 
         # Open A:\ZFC\LUT\LUT%02d.YF4 (or legacy LUT%d.YF4 for 1..9) via shared helper.
         'do_sd_load:'
@@ -1286,13 +1295,13 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[sp,#{offset}];subs r0,r0,r1;str r0,[sp,#{offset}];'
         if log_append else ''
     )
-    # Tracker slots after the descriptor: popup, table load, LUT (+ cache), cores.
+    # Logging consumes only the caller's stack snapshot, after surrendering
+    # the table. A slow SD append must not delay a mode switch requesting it.
     log_record = (
-        f'mov r0,r1;mov r1,sp;movs r2,#{R_OK};{n(log_append)}b release_busy;'
-        f'log_failure:mov r2,r0;movs r0,#0;mov r1,sp;{n(log_append)}'
+        'cmp r9,#0;bne hook_out;mov r2,r0;'
+        f'movs r0,#0;cmp r2,#{R_OK};it eq;moveq r0,r1;mov r1,sp;{n(log_append)}'
         if log_append else ''
     )
-    on_failure = 'log_failure' if log_append else 'release_busy'
     return (
         f'photo_lut_hook:push {{r4-r11,lr}};sub sp,#{stack};'
         'mov r4,r0;mov r5,r1;mov r6,r2;'
@@ -1422,12 +1431,20 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         f'err_trans:movs r0,#{R_TRANSLATION};b record_done;'
         f'err_mem:movs r0,#{R_MEMORY};b record_done;'
         'record_done:cmp r9,#0;bne release_busy;'
-        f'str r0,[r7,#{ST_CODE}];cmp r0,#{R_OK};bne {on_failure};'
+        f'str r0,[r7,#{ST_CODE}];cmp r0,#{R_OK};bne release_busy;'
         f'{c("r1", MS_CLOCK)}ldr r1,[r1];ldr r2,[sp,#32];subs r1,r1,r2;str r1,[r7,#{ST_MS}];'
         f'ldr r1,[r7,#{ST_COUNT}];adds r1,#1;str r1,[r7,#{ST_COUNT}];'
+        # Race the gate's 1 -> 3 with our 1 -> 0 using the same exclusive
+        # word. If the gate won, both cores and plane cache cleans are now
+        # finished. Keep ownership until the matching lease has been retired.
+        f'release_busy:dmb sy;add r3,r7,#{ST_BUSY};'
+        f'unlock_try:ldrex r2,[r3];cmp r2,#{RELEASE_PENDING};beq unlock_drain;'
+        'movs r2,#0;strex r12,r2,[r3];cmp r12,#0;bne unlock_try;b unlocked;'
+        'unlock_drain:clrex;dmb sy;push {r0,r1};mov r0,r7;bl plut_release_pool;pop {r0,r1};'
+        f'dmb sy;movs r2,#0;str r2,[r7,#{ST_BUSY}];'
+        'unlocked:'
         + log_record
         +
-        f'release_busy:dmb sy;movs r0,#0;str r0,[r7,#{ST_BUSY}];'
         f'hook_out:add sp,#{stack};pop {{r4-r11,pc}};'
     )
 
@@ -1445,39 +1462,39 @@ def _gate_asm(hooks):
     )
 
 
-def _is_empty_gate_asm(get, state_offset, release_fn):
-    """Hook at 0x100CC3D2(r0=pool_idx): release our 64 MiB lease when stock checks emptiness."""
+def _pool_gate_asm(get, state_offset, release_fn):
+    """Handle a matching pool request without waiting for a running transform.
+
+    Re-read the wrapper and pool on a failed reservation. A competing capture
+    may have replaced the lease. Repeat notifications collapse into one bit.
+    Never hold an exclusive reservation across a call to a camera function.
+    """
     return (
-        'push {r0-r3,r4,lr};mov r4,r0;'
-        f'{n(get)}cmp r0,#0;beq emp_out;'
-        f'{c("r1", state_offset)}add r1,r0,r1;'
-        f'ldr r2,[r1,#{ST_WRAPPER}];cmp r2,#0;beq emp_out;'
-        f'ldr r2,[r1,#{ST_POOL_IDX}];cmp r2,r4;bne emp_out;'
-        f'add r2,r1,#{ST_BUSY};ldrex r3,[r2];cmp r3,#0;bne emp_clrex;'
-        'movs r0,#1;strex r3,r0,[r2];cmp r3,#0;bne emp_out;dmb sy;'
-        f'push {{r1,r2}};mov r0,r1;{n(release_fn)}pop {{r1,r2}};'
-        'dmb sy;movs r0,#0;str r0,[r2];b emp_out;'
-        'emp_clrex:clrex;'
-        'emp_out:pop {r0-r3,r4,lr};'
+        'push {r0-r6,lr};mov r4,r0;'
+        f'{n(get)}cmp r0,#0;beq pool_out;'
+        f'{c("r1", state_offset)}add r1,r0,r1;add r2,r1,#{ST_BUSY};movs r5,#4;'
+        f'pool_try:ldrex r3,[r2];cmp r3,#{RELEASE_PENDING};beq pool_cancel;'
+        f'ldr r0,[r1,#{ST_WRAPPER}];cmp r0,#0;beq pool_cancel;dmb sy;'
+        f'ldr r0,[r1,#{ST_POOL_IDX}];cmp r0,r4;bne pool_cancel;'
+        f'movs r0,#1;cmp r3,#0;it ne;movne r0,#{RELEASE_PENDING};'
+        'strex r3,r0,[r2];cmp r3,#0;beq pool_claimed;subs r5,#1;bne pool_try;b pool_out;'
+        f'pool_claimed:dmb sy;cmp r0,#{RELEASE_PENDING};beq pool_out;'
+        f'mov r6,r2;mov r0,r1;{n(release_fn)}'
+        'dmb sy;movs r0,#0;str r0,[r6];b pool_out;'
+        'pool_cancel:clrex;'
+        'pool_out:pop {r0-r6,lr};'
+    )
+
+
+def _is_empty_gate_asm(get, state_offset, release_fn):
+    return _pool_gate_asm(get, state_offset, release_fn) + (
         f'push {{r4,r5,r6,lr}};mov r5,r0;{n(0x100CC56C)}mov r0,r5;'
         f'.balign 4;ldr.w pc,[pc,#0];.word {POOL_IS_EMPTY_RESUME | 1};'
     )
 
 
 def _teardown_gate_asm(get, state_offset, release_fn):
-    """Hook at 0x100CC3EC(r0=pool_idx): release our 64 MiB lease before pool deactivation."""
-    return (
-        'push {r0-r3,r4,lr};mov r4,r0;'
-        f'{n(get)}cmp r0,#0;beq td_out;'
-        f'{c("r1", state_offset)}add r1,r0,r1;'
-        f'ldr r2,[r1,#{ST_WRAPPER}];cmp r2,#0;beq td_out;'
-        f'ldr r2,[r1,#{ST_POOL_IDX}];cmp r2,r4;bne td_out;'
-        f'add r2,r1,#{ST_BUSY};ldrex r3,[r2];cmp r3,#0;bne td_clrex;'
-        'movs r0,#1;strex r3,r0,[r2];cmp r3,#0;bne td_out;dmb sy;'
-        f'push {{r1,r2}};mov r0,r1;{n(release_fn)}pop {{r1,r2}};'
-        'dmb sy;movs r0,#0;str r0,[r2];b td_out;'
-        'td_clrex:clrex;'
-        'td_out:pop {r0-r3,r4,lr};'
+    return _pool_gate_asm(get, state_offset, release_fn) + (
         f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(0x100CC56C)}'
         f'.balign 4;ldr.w pc,[pc,#0];.word {POOL_TEARDOWN_RESUME | 1};'
     )
@@ -1944,11 +1961,11 @@ def add(plan, downstream=False):
     # Install automatic release gate at 0x100CC3D2 (is_pool_empty) and 0x100CC3EC (teardown).
     emp_addr, _ = plan.assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), TEARDOWN_GATE_BYTES)
     plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
-              'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
+              'Photo LUT: request table release on stock pool check', POOL_IS_EMPTY_EXPECTED)
 
     td_addr, _ = plan.assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), TEARDOWN_GATE_BYTES)
     plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
-              'Photo LUT: release 64 MiB pool lease before mode-switch teardown', POOL_TEARDOWN_EXPECTED)
+              'Photo LUT: request table release on mode-switch teardown', POOL_TEARDOWN_EXPECTED)
 
     info = dict(
         hook=hex(hook_addr | 1),
