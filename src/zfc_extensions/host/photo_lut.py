@@ -3,7 +3,7 @@
 """Host reference and offline .cube -> .YF4 pre-expander for in-camera Photo LUT.
 
 Ports the 64 MiB full-domain YUV pre-expanded 3D LUT format from WonderLantern
-Z6-Testflight (lut_yuv_preexpand_v1) to Nikon Z30:
+Z6-Testflight (lut_yuv_preexpand_v1) to Nikon Z fc C 1.81:
   - File layout: 512-byte header + 67,108,864-byte payload (256^3 uint32 LE).
   - Table index: (Cr << 16) | (Cb << 8) | Y  (Y fastest for NV16 cache locality).
   - Entry value: outY | (outCb << 8) | (outCr << 16)  (top byte 0).
@@ -13,7 +13,9 @@ same 512 + 64 MiB binary payload layout and are directly interchangeable.
 """
 from pathlib import Path
 import hashlib
+import math
 import struct
+from tempfile import NamedTemporaryFile
 
 YF4_HEADER_BYTES = 512
 YF4_ENTRIES = 256 * 256 * 256
@@ -81,12 +83,13 @@ def _blend(a, b, f):
 
 
 def parse_cube_text(text):
-    """Parse a standard 3D .cube document (size 16, 17, 33, or 65) into (size, rows)."""
+    """Parse a standard 3D .cube document (size 2..65) into (size, rows)."""
     rows = []
     size = None
     domain_min = [0.0, 0.0, 0.0]
     domain_max = [1.0, 1.0, 1.0]
-    for raw_line in text.splitlines():
+    domains = set()
+    for raw_line in text.removeprefix('\ufeff').splitlines():
         line = raw_line.split('#', 1)[0].strip()
         if not line:
             continue
@@ -95,21 +98,32 @@ def parse_cube_text(text):
         if key == 'TITLE':
             continue
         if key == 'LUT_3D_SIZE':
-            if size is not None:
-                raise ValueError('Duplicate LUT_3D_SIZE')
+            if size is not None or len(parts) != 2:
+                raise ValueError('Bad or duplicate LUT_3D_SIZE')
             size = int(parts[1])
+            if not 2 <= size <= 65:
+                raise ValueError(f'Unsupported LUT_3D_SIZE: {size} (expected 2..65)')
             continue
-        if key == 'DOMAIN_MIN':
-            domain_min = [float(x) for x in parts[1:4]]
-            continue
-        if key == 'DOMAIN_MAX':
-            domain_max = [float(x) for x in parts[1:4]]
+        if key in ('DOMAIN_MIN', 'DOMAIN_MAX'):
+            if len(parts) != 4 or key in domains:
+                raise ValueError(f'Bad or duplicate {key}')
+            domains.add(key)
+            triple = [float(x) for x in parts[1:]]
+            if key == 'DOMAIN_MIN':
+                domain_min = triple
+            else:
+                domain_max = triple
             continue
         if len(parts) != 3 or key.startswith('LUT_'):
             raise ValueError(f'Unsupported .cube line: {line}')
-        rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
-    if size is None or not (2 <= size <= 65):
-        raise ValueError(f'Unsupported LUT_3D_SIZE: {size} (expected 2..65)')
+        row = (float(parts[0]), float(parts[1]), float(parts[2]))
+        if not (math.isfinite(row[0]) and math.isfinite(row[1]) and math.isfinite(row[2])):
+            raise ValueError(f'Non-finite .cube entry: {line}')
+        rows.append(row)
+        if len(rows) > 65 ** 3:
+            raise ValueError('Too many .cube entries')
+    if size is None:
+        raise ValueError('Missing LUT_3D_SIZE')
     if len(rows) != size ** 3:
         raise ValueError(f'Expected {size ** 3} entries, got {len(rows)}')
     if domain_min != [0.0, 0.0, 0.0] or domain_max != [1.0, 1.0, 1.0]:
@@ -118,7 +132,7 @@ def parse_cube_text(text):
 
 
 def read_cube(path):
-    """Parse a standard 3D .cube file (size 16, 17, 33, or 65) into (size, rows)."""
+    """Parse a standard 3D .cube file (size 2..65) into (size, rows)."""
     return parse_cube_text(Path(path).read_text(encoding='utf-8-sig'))
 
 
@@ -156,74 +170,65 @@ def resample_to_65_u16(size, rows):
     return np.floor(np.clip(t, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
 
 
+def _expand_rgb(grid, low, weight):
+    """Map each possible 8-bit RGB colour to one packed Y/Cb/Cr value."""
+    import numpy as np
+
+    def blend(a, b, f):
+        # Preserve the three separate roundings in R, G, B order. The largest
+        # numerator is 65535 * 255 + 127, well within a signed 32-bit lane.
+        return (a * (255 - f) + b * f + 127) // 255
+
+    # Keep output channels in separate planes. Reuse the R interpolation
+    # across all G and B samples and retain just two expanded G planes.
+    cube = np.ascontiguousarray(np.moveaxis(grid, -1, 1), dtype=np.int32)
+    red = blend(cube.take(low, axis=-1), cube.take(low + 1, axis=-1), weight)
+    rgb = np.empty((256, 256, 256), dtype='<u4')
+    previous = None
+    for k, plane in enumerate(red):
+        current = blend(plane[:, low], plane[:, low + 1], weight[:, None])
+        if previous is not None:
+            for i in range((k - 1) * 4, k * 4):
+                r, g, b = (blend(previous, current, weight[i]) + 128) // 257
+                y = (77 * r + 150 * g + 29 * b) >> 8
+                cb = (128 + ((-43 * r - 85 * g + 128 * b) >> 8)) & 255
+                cr = (128 + ((128 * r - 107 * g - 20 * b) >> 8)) & 255
+                rgb[i] = y | (cb << 8) | (cr << 16)
+        previous = current
+    return rgb.reshape(-1)
+
+
 def generate_yf4_payload(grid65_u16):
-    """Generate the 64 MiB Y-fastest uint32 payload matching Z6 independent_point() bit-for-bit."""
+    """Generate a bit-exact 64 MiB Y-fastest table from the 65^3 RGB grid."""
+    return _yf4_array(grid65_u16).tobytes()
+
+
+def _yf4_array(grid65_u16):
+    """Little-endian 32-bit entries for hashing and file writes without a copy."""
     import numpy as np
     if grid65_u16.shape != (65, 65, 65, 3) or grid65_u16.dtype != np.uint16:
         raise ValueError('Expected (65, 65, 65, 3) uint16 grid')
 
-    # Precompute 256-entry 1D indices and weights matching Z6 reference.c:
-    #   x = c // 4, fx = x + 64 * (c % 4)
-    c_vals = np.arange(256, dtype=np.int32)
-    idx_lut = c_vals // 4
-    frac_lut = idx_lut + 64 * (c_vals % 4)
-    # Clamp upper index to 64 when c == 255 (idx=63, fx=255 -> weight 1 on idx+1=64).
-    y_vec = np.arange(256, dtype=np.int32)[None, :]  # (1, 256)
+    channel = np.arange(256, dtype=np.int32)
+    low = channel // 4
+    weight = low + 64 * (channel % 4)
+    rgb = _expand_rgb(grid65_u16, low, weight)
 
+    # Output [Cr, Cb, Y]. R only depends on Cr and Y, B on Cb and Y.
+    # Signed arithmetic right shift rounds down, including negative values.
+    y = channel[None, :]
+    chroma = (channel - 128)[:, None]
+    red = np.clip(y + ((91881 * chroma + 32768) >> 16), 0, 255)
+    blue = np.clip(y + ((116130 * chroma + 32768) >> 16), 0, 255) << 16
     out = np.empty((256, 256, 256), dtype='<u4')
-    cb_vals = np.arange(256, dtype=np.int32) - 128
-
-    def nearest_vec(v):
-        return np.where(v >= 0, (v + 32768) // 65536, -((-v + 32767) // 65536))
-
-    def floor256_vec(v):
-        return np.where(v >= 0, v // 256, -((-v + 255) // 256))
-
-    def blend_vec(a, b, f):
-        return (a * (255 - f) + b * f + 127) // 255
-
-    db_row = nearest_vec(116130 * cb_vals)[:, None]  # (256, 1)
-
-    for cr_u8 in range(256):
-        v = cr_u8 - 128
-        dr = _nearest16(91881 * v)
-        dg_row = nearest_vec(-22554 * cb_vals - 46802 * v)[:, None]  # (256, 1)
-
-        r = np.clip(y_vec + dr, 0, 255)            # (1, 256) -> broadcast to (256, 256)
-        g = np.clip(y_vec + dg_row, 0, 255)        # (256, 256)
-        b = np.clip(y_vec + db_row, 0, 255)        # (256, 256)
-
-        ix, fx = idx_lut[r], frac_lut[r]
-        iy, fy = idx_lut[g], frac_lut[g]
-        iz, fz = idx_lut[b], frac_lut[b]
-
-        # Broadcast ix/fx to (256, 256) for fancy indexing
-        ix_b = np.broadcast_to(ix, (256, 256))
-        fx_b = np.broadcast_to(fx, (256, 256))
-
-        rgb_out = []
-        for ch in range(3):
-            g_ch = grid65_u16[..., ch].astype(np.int64)
-            p00 = blend_vec(g_ch[iz, iy, ix_b],     g_ch[iz, iy, ix_b + 1],     fx_b)
-            p10 = blend_vec(g_ch[iz, iy + 1, ix_b], g_ch[iz, iy + 1, ix_b + 1], fx_b)
-            p01 = blend_vec(g_ch[iz + 1, iy, ix_b], g_ch[iz + 1, iy, ix_b + 1], fx_b)
-            p11 = blend_vec(g_ch[iz + 1, iy + 1, ix_b], g_ch[iz + 1, iy + 1, ix_b + 1], fx_b)
-            p0 = blend_vec(p00, p10, fy)
-            p1 = blend_vec(p01, p11, fy)
-            val = (blend_vec(p0, p1, fz) + 128) // 257
-            rgb_out.append(val.astype(np.int32))
-
-        rr, gg, bb = rgb_out
-        oy = (77 * rr + 150 * gg + 29 * bb) // 256
-        ocb = (128 + floor256_vec(-43 * rr - 85 * gg + 128 * bb)) & 0xFF
-        ocr = (128 + floor256_vec(128 * rr - 107 * gg - 20 * bb)) & 0xFF
-        out[cr_u8] = (oy.astype(np.uint32) | (ocb.astype(np.uint32) << 8) | (ocr.astype(np.uint32) << 16))
-
-    return out.tobytes()
+    for cr in range(256):
+        dg = (-22554 * chroma - 46802 * (cr - 128) + 32768) >> 16
+        green = np.clip(y + dg, 0, 255)
+        out[cr] = rgb[blue | (green << 8) | red[cr]]
+    return out
 
 
-def _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=2.2, stock_y2c=STOCK_Y2C_BOOST):
-    """EXPEED 6 MIPU stages 1-2 (CMAT -> TONE -> post-TONE stock Y2C) returning (y, cb, cr)."""
+def _tone_input(rgb_lin, cmat_6, gamma):
     import numpy as np
     a01, a02, a10, a12, a20, a21 = cmat_6
     M = np.array([
@@ -232,7 +237,13 @@ def _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=2.2, stock_y2c=STOCK_Y2C_B
         [a20, a21, 1.0 - a20 - a21],
     ], dtype=np.float64)
     cm = np.clip(np.einsum('ij,...j->...i', M, rgb_lin), 0.0, 1.0)
-    x = np.power(cm, 1.0 / gamma)
+    return np.power(cm, 1.0 / gamma)
+
+
+def _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=2.2, stock_y2c=STOCK_Y2C_BOOST):
+    """EXPEED 6 MIPU stages 1-2 (CMAT -> TONE -> post-TONE stock Y2C) returning (y, cb, cr)."""
+    import numpy as np
+    x = _tone_input(rgb_lin, cmat_6, gamma)
     gam = x * 16.0
     out = np.empty_like(rgb_lin)
     for ch in range(3):
@@ -436,8 +447,9 @@ def build_yf4_from_cube_text(cube_text, out_path, title=None, source='<cube>'):
     """Convert a .cube document string to a 64 MiB + 512 B .YF4 file ready for A:\\ZFC\\LUT\\."""
     size, rows = parse_cube_text(cube_text)
     grid65 = resample_to_65_u16(size, rows)
-    payload = generate_yf4_payload(grid65)
-    assert len(payload) == YF4_PAYLOAD_BYTES
+    payload = memoryview(_yf4_array(grid65)).cast('B')
+    if len(payload) != YF4_PAYLOAD_BYTES:
+        raise ValueError('Unexpected YF4 payload size')
     mipu, hs01 = compile_grid65_to_preview(grid65)
     mipu_blob = pack_mipu_block(mipu)
     hs01_blob = pack_hs01_block(hs01)
@@ -451,21 +463,80 @@ def build_yf4_from_cube_text(cube_text, out_path, title=None, source='<cube>'):
     header[HSL_BLOCK_OFFSET:HSL_BLOCK_OFFSET + HSL_BLOCK_BYTES] = hs01_blob
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(bytes(header) + payload)
+    # A failed write (for example a full SD card) must preserve the previous LUT.
+    temp = NamedTemporaryFile(dir=out_path.parent, prefix='.yf4-', suffix='.tmp', delete=False)
+    try:
+        with temp:
+            temp.write(header)
+            temp.write(payload)
+        Path(temp.name).replace(out_path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
     return dict(source=str(source), output=str(out_path), source_size=size,
                 bytes=YF4_FILE_BYTES, payload_sha256=digest.hex(), mipu=mipu, hs01=hs01)
 
 
 def build_yf4_file(cube_path, out_path, title=None):
     """Convert a .cube file to a 64 MiB + 512 B .YF4 file ready for A:\\ZFC\\LUT\\."""
+    if Path(cube_path).resolve() == Path(out_path).resolve():
+        raise ValueError('Input .cube and output .YF4 paths must differ')
     text = Path(cube_path).read_text(encoding='utf-8-sig')
     return build_yf4_from_cube_text(text, out_path, title=title or Path(cube_path).stem, source=str(cube_path))
+
+
+def _apply_dense_table(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, table, vu):
+    """Fast path for byte planes and a flat, buffer-backed 32-bit table."""
+    try:
+        raw = memoryview(table)
+        y_buf, uv_buf = memoryview(y_plane), memoryview(uv_plane)
+    except TypeError:
+        return False
+    import numpy as np
+    if raw.ndim != 1:
+        raise ValueError('YF4 table must be flat')
+    if raw.itemsize == 1 and raw.c_contiguous:
+        if raw.nbytes != YF4_PAYLOAD_BYTES:
+            raise ValueError('Expected the 64 MiB YF4 payload without its header')
+        lut = np.frombuffer(raw, dtype='<u4')
+    else:
+        lut = np.asarray(raw)
+    if lut.size != YF4_ENTRIES or lut.dtype.kind not in 'iu' or lut.itemsize != 4:
+        raise ValueError('YF4 table must contain 2^24 uint32 entries')
+    if lut.dtype.kind == 'i':
+        lut = lut.view(lut.dtype.str.replace('i', 'u'))
+    if not y_buf.c_contiguous or not uv_buf.c_contiguous:
+        raise ValueError('Buffer-backed YF4 lookup requires contiguous byte planes')
+
+    # The second axis is one luma row for NV16 and two for NV12. Limit
+    # temporaries to a strip so full-resolution frames fit on modest hosts.
+    rows = height // fmt
+    y = np.ndarray((rows, fmt, width // 2, 2), dtype=np.uint8, buffer=y_buf,
+                   strides=(fmt * y_stride, y_stride, 2, 1))
+    uv = np.ndarray((rows, width // 2, 2), dtype=np.uint8, buffer=uv_buf,
+                    strides=(uv_stride, 2, 1))
+    for row in range(0, rows, 32):
+        block = y[row:row + 32]
+        pairs = uv[row:row + 32]
+        index = ((pairs[..., vu].astype(np.uint32) << 8)
+                 | (pairs[..., 1 - vu].astype(np.uint32) << 16))
+        pixels = lut[index[:, None, :, None] | block]
+        block[:] = pixels & 255
+        # Separate the chroma bytes by 16 bits so sums cannot carry between
+        # them. Round once per 2x1 or 2x2 block, exactly like the ARM kernel.
+        chroma = ((pixels >> 8) & 255) | (pixels & 0xff0000)
+        total = chroma[:, 0, :, 0] + chroma[:, 0, :, 1]
+        if fmt == 2:
+            total += chroma[:, 1, :, 0] + chroma[:, 1, :, 1]
+        average = (total + fmt * 0x10001) >> fmt
+        pairs[..., vu] = average & 255
+        pairs[..., 1 - vu] = (average >> 16) & 255
+    return True
 
 
 def apply_yf4_plane(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, table, vu=0):
     """Exact pixel contract for the ARM Thumb-2 kernel (NV16 fmt=1 and NV12 fmt=2).
 
-    `table` is a sequence/array of 2^24 uint32 entries (or a callable/dict for small tests),
+    `table` is a flat uint32 array, a raw 64 MiB payload, or a callable/dict for small tests,
     indexed by (Cr << 16) | (Cb << 8) | Y, returning outY | (outCb << 8) | (outCr << 16).
     Mutates `y_plane` and `uv_plane` (bytearrays) in place.
     """
@@ -475,6 +546,26 @@ def apply_yf4_plane(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, 
         raise ValueError('Width must be even')
     if fmt == 2 and (height & 1):
         raise ValueError('NV12 height must be even')
+
+    if vu not in (0, 1):
+        raise ValueError('vu must be 0 or 1')
+    if width <= 0 or height <= 0 or min(y_stride, uv_stride) < width:
+        raise ValueError('Invalid plane dimensions or strides')
+    for plane in (y_plane, uv_plane):
+        try:
+            buf = memoryview(plane)
+        except TypeError:
+            if not hasattr(plane, '__setitem__'):
+                raise ValueError('Planes must be writable') from None
+        else:
+            if buf.readonly or buf.format != 'B' or buf.ndim != 1:
+                raise ValueError('Planes must be writable flat unsigned byte buffers')
+    if (len(y_plane) < (height - 1) * y_stride + width
+            or len(uv_plane) < (height // fmt - 1) * uv_stride + width):
+        raise ValueError('Truncated Y or UV plane')
+    if not callable(table) and _apply_dense_table(
+            y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, table, vu):
+        return
 
     lookup = table if callable(table) else table.__getitem__
 
@@ -648,27 +739,46 @@ def _lm_refine_mipu(rgb_lin, target_lab, sw, start, sectors=None, iterations=40,
         creg = p[:6] * cmat_reg
         return np.concatenate((((pred - target_lab) * sw[:, None]).ravel(), bend, creg))
 
-    def cost(p):
-        r = residuals(p)
-        return float(r @ r)
-
     p = _project(start)
-    c, lam, eps = cost(p), 1e-3, 1e-4
+    r = residuals(p)
+    c, lam, eps = float(r @ r), 1e-3, 1e-4
+    n = rgb_lin.shape[0]
     for _ in range(iterations):
-        r = residuals(p)
-        jac = np.empty((r.size, p.size))
-        for k in range(p.size):
+        jac = np.zeros((r.size, p.size))
+        for k in (*range(6), *range(57, 62)):
             q = p.copy()
             q[k] += eps
             jac[:, k] = (residuals(q) - r) / eps
+
+        # A sample uses two adjacent nodes of a tone curve. Each curvature
+        # residual uses three. Perturbing every third node at once therefore
+        # gives exactly the same finite differences in 9 calls instead of 51.
+        x = _tone_input(rgb_lin, p[:6], 2.2)
+        left = np.minimum((x * 16).astype(np.int32), 15)
+        pixels = jac[:3 * n].reshape(n, 3, -1)
+        for channel in range(3):
+            first = 6 + 17 * channel
+            bend = 3 * n + 15 * channel
+            for group in range(3):
+                q = p.copy()
+                q[first + group:first + 17:3] += eps
+                diff = (residuals(q) - r) / eps
+                samples = diff[:3 * n].reshape(n, 3)
+                for k in range(group, 17, 3):
+                    active = (left[:, channel] == k) | (left[:, channel] == k - 1)
+                    pixels[active, :, first + k] = samples[active]
+                    rows = slice(bend + max(k - 2, 0), bend + min(k + 1, 15))
+                    jac[rows, first + k] = diff[rows]
         jtj, jtr = jac.T @ jac, jac.T @ r
         improved = False
         for _ in range(8):
             step = np.linalg.solve(jtj + lam * np.diag(np.diag(jtj) + 1e-9), -jtr)
             cand = _project(p + step)
-            cc = cost(cand)
+            trial = residuals(cand)
+            cc = float(trial @ trial)
             if cc < c:
-                p, c, lam, improved = cand, cc, max(lam / 3, 1e-7), True
+                p, r, c = cand, trial, cc
+                lam, improved = max(lam / 3, 1e-7), True
                 break
             lam *= 4
         if not improved or lam > 1e6:
