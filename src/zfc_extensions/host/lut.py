@@ -4,10 +4,10 @@
 
 The supported on-camera subset is 3D integer-size tables (2..65 per side),
 shared domain via DOMAIN_MIN/MAX, RGB channels in .cube order (red fastest).
-Everything else in a .cube file is rejected, not ignored. The camera-side
-loader consumes the packed binary produced by pack_binary(); both sides must
-agree on :data:`BINARY_HEADER`.
+This is the legacy WL3L reference. The Z fc photo slots use YF4, implemented
+in the separate photo_lut module.
 """
+import math
 import struct
 
 BINARY_MAGIC = b'WL3L'
@@ -37,14 +37,15 @@ def parse_cube(text):
     domain_max = (1.0, 1.0, 1.0)
     title = None
     values = []
-    for number, raw in enumerate(text.splitlines(), 1):
+    domains = set()
+    for number, raw in enumerate(text.removeprefix('\ufeff').splitlines(), 1):
         line = raw.strip()
+        if line[:5].upper() != 'TITLE':
+            line = line.partition('#')[0].strip()
         if not line:
             continue
         parts = line.split()
         keyword = parts[0].upper()
-        if keyword == '#':
-            continue
         if keyword == 'TITLE':
             title = line[5:].strip().strip('"')
             continue
@@ -60,13 +61,18 @@ def parse_cube(text):
             continue
         if keyword == 'LUT_1D_SIZE':
             raise CubeError(f'line {number}: 1D LUT files are not supported')
-        if keyword == 'DOMAIN_MIN' or keyword == 'DOMAIN_MAX':
+        if keyword in ('DOMAIN_MIN', 'DOMAIN_MAX'):
+            if keyword in domains:
+                raise CubeError(f'line {number}: duplicate {keyword}')
+            domains.add(keyword)
             if len(parts) != 4:
                 raise CubeError(f'line {number}: {keyword} needs exactly three values')
             try:
                 triple = tuple(float(part) for part in parts[1:])
             except ValueError:
                 raise CubeError(f'line {number}: {keyword} value is not a number') from None
+            if not all(map(math.isfinite, triple)):
+                raise CubeError(f'line {number}: non-finite {keyword}')
             if keyword == 'DOMAIN_MIN':
                 domain_min = triple
             else:
@@ -77,6 +83,8 @@ def parse_cube(text):
             values.append(tuple(float(part) for part in parts))
         except ValueError:
             raise CubeError(f'line {number}: unknown directive {parts[0]!r}') from None
+        if len(values) > (size or MAX_SIZE) ** 3:
+            raise CubeError(f'line {number}: too many table rows')
         if len(values[-1]) != 3:
             raise CubeError(f'line {number}: table rows need exactly three channels')
     if size is None:
@@ -133,47 +141,53 @@ def pack_binary(size, domain_min, domain_max, table):
     maps incoming 8-bit RGB (x*257) into [domain_min, domain_max] with the
     same arithmetic the host reference uses here.
     """
-    scale = 65535.0
-    spans = tuple(hi - lo for lo, hi in zip(domain_min, domain_max))
-    endpoints = tuple(domain_min) + tuple(domain_max)
-    if any(not -1e-9 <= value <= 1.0 + 1e-9 for value in endpoints):
+    import numpy as np
+    if not isinstance(size, int) or not MIN_SIZE <= size <= MAX_SIZE:
+        raise CubeError(f'binary LUT size outside {MIN_SIZE}..{MAX_SIZE}')
+    lo, hi = np.asarray(domain_min, dtype=np.float64), np.asarray(domain_max, dtype=np.float64)
+    if lo.shape != (3,) or hi.shape != (3,):
+        raise CubeError('binary LUT domain needs three axes')
+    endpoints = np.concatenate((lo, hi))
+    if not np.all((endpoints >= -1e-9) & (endpoints <= 1.0 + 1e-9)):
         raise CubeError('binary LUT domain endpoints must lie within [0, 1]')
-    data = bytearray()
-    for index in range(size ** 3):
-        for channel in range(3):
-            value = table[index * 3 + channel]
-            lo, span = domain_min[channel], spans[channel]
-            normalized = (value - lo) / span if span else 0.0
-            data += struct.pack('<H', max(0, min(65535, round(normalized * scale))))
-    domain_fields = tuple(int(round(value * scale)) for value in endpoints)
-    header = BINARY_HEADER.pack(BINARY_MAGIC, BINARY_VERSION, size, 0, *domain_fields)
-    return header + bytes(data)
+    fields = np.rint(endpoints * 65535.0).astype(np.int32)
+    if np.any(fields[:3] >= fields[3:]):
+        raise CubeError('binary LUT domain is empty after 16-bit quantization')
+    values = np.asarray(table, dtype=np.float64)
+    if values.size != size ** 3 * 3 or not np.isfinite(values).all():
+        raise CubeError('invalid binary LUT sample count or non-finite table value')
+    normalized = (values.reshape(-1, 3) - lo) / (hi - lo)
+    data = np.rint(np.clip(normalized, 0.0, 1.0) * 65535.0).astype('<u2')
+    return BINARY_HEADER.pack(BINARY_MAGIC, BINARY_VERSION, size, 0, *fields) + data.tobytes()
 
 
-def unpack_binary(payload):
-    """Inverse of pack_binary; returns the parse_cube-shaped dict."""
+def _validated_header(payload):
     if len(payload) < BINARY_HEADER.size:
         raise CubeError('truncated binary LUT header')
     fields = BINARY_HEADER.unpack_from(payload)
-    if fields[0] != BINARY_MAGIC or fields[1] != BINARY_VERSION:
+    if fields[0] != BINARY_MAGIC or fields[1] != BINARY_VERSION or fields[3]:
         raise CubeError('not a WL3L v1 binary LUT')
     size = fields[2]
     if not MIN_SIZE <= size <= MAX_SIZE:
         raise CubeError(f'binary LUT size {size} outside {MIN_SIZE}..{MAX_SIZE}')
-    mins = [fields[4 + i] / 65535.0 for i in range(3)]
-    maxs = [fields[7 + i] / 65535.0 for i in range(3)]
-    if any(not (lo < hi) for lo, hi in zip(mins, maxs)):
+    if any(lo >= hi for lo, hi in zip(fields[4:7], fields[7:10])):
         raise CubeError('binary LUT domain is empty')
     expected = BINARY_HEADER.size + size ** 3 * 6
     if len(payload) != expected:
         raise CubeError(f'binary LUT data length {len(payload)} != {expected}')
-    table = []
-    for index in range(size ** 3):
-        for channel in range(3):
-            raw = struct.unpack_from('<H', payload, BINARY_HEADER.size + (index * 3 + channel) * 2)[0]
-            table.append(mins[channel] + raw / 65535.0 * (maxs[channel] - mins[channel]))
-    return dict(size=size, domain_min=tuple(mins), domain_max=tuple(maxs),
-                title=None, table=tuple(table))
+    return fields
+
+
+def unpack_binary(payload):
+    """Inverse of pack_binary, returning a parse_cube-shaped dict."""
+    import numpy as np
+    fields = _validated_header(payload)
+    mins = tuple(v / 65535.0 for v in fields[4:7])
+    maxs = tuple(v / 65535.0 for v in fields[7:10])
+    raw = np.frombuffer(payload, dtype='<u2', offset=BINARY_HEADER.size).reshape(-1, 3)
+    table = mins + raw / 65535.0 * (np.array(maxs) - mins)
+    return dict(size=fields[2], domain_min=mins, domain_max=maxs,
+                title=None, table=tuple(table.ravel().tolist()))
 
 
 def identity_cube(size=17):
@@ -238,7 +252,7 @@ def trilinear_int(block_data, red, green, blue):
 
     block_data is a full WL3L payload. Returns three 0..255 integers.
     """
-    fields = BINARY_HEADER.unpack_from(block_data)
+    fields = _validated_header(block_data)
     size = fields[2]
     mins = fields[4:7]
     maxs = fields[7:10]
@@ -262,21 +276,18 @@ def trilinear_int(block_data, red, green, blue):
     base_b, wlo_b, whi_b = axis(blue, mins[2], maxs[2])
     row_y = size * 6
     row_z = size * row_y
-    out = []
-    for channel in range(3):
-        acc = 0
-        for index in range(8):
-            dx = base_r + (index & 1)
-            dy = base_g + ((index >> 1) & 1)
-            dz = base_b + ((index >> 2) & 1)
-            value = struct.unpack_from('<H', block_data,
-                table_offset + dx * 6 + dy * row_y + dz * row_z + channel * 2)[0]
-            weight = ((whi_r if index & 1 else wlo_r)
-                      * (whi_g if index & 2 else wlo_g) >> 16)
-            weight = (weight * (whi_b if index & 4 else wlo_b)) >> 16
-            acc += value * weight >> 16
-        out.append(clamp8(acc >> 8))
-    return tuple(out)
+    red_acc = green_acc = blue_acc = 0
+    for index in range(8):
+        dx = base_r + (index & 1)
+        dy = base_g + ((index >> 1) & 1)
+        dz = base_b + ((index >> 2) & 1)
+        r, g, b = struct.unpack_from('<3H', block_data, table_offset + dx*6 + dy*row_y + dz*row_z)
+        weight = (whi_r if index & 1 else wlo_r) * (whi_g if index & 2 else wlo_g) >> 16
+        weight = weight * (whi_b if index & 4 else wlo_b) >> 16
+        red_acc += r * weight >> 16
+        green_acc += g * weight >> 16
+        blue_acc += b * weight >> 16
+    return clamp8(red_acc >> 8), clamp8(green_acc >> 8), clamp8(blue_acc >> 8)
 
 
 def lut_effect_int(block_data, y, cb, cr):
@@ -284,38 +295,86 @@ def lut_effect_int(block_data, y, cb, cr):
     return rgb_to_ycbcr_int(*trilinear_int(block_data, *ycbcr_to_rgb_int(y, cb, cr)))
 
 
+def _wl3l_block(fields, table, y, c):
+    """Vectorized fixed-point reference. Keep all three rounding steps per corner."""
+    import numpy as np
+    size = fields[2]
+    ys = (y.astype(np.int32) - Y_OFFSET) * FWD_Y_SCALE >> 10
+    chroma = c.astype(np.int32) - C_OFFSET
+    cb = np.repeat(chroma[:, ::2], 2, axis=1)[:, :y.shape[1]]
+    cr = np.repeat(chroma[:, 1::2], 2, axis=1)[:, :y.shape[1]]
+
+    def axis(value, lo, hi):
+        # 65535 << 16 and 65535 * 65535 both fit in unsigned 32 bits.
+        coord = np.clip(value, 0, 255).astype(np.uint32) * 257
+        t = ((np.clip(coord, lo, hi) - lo) << 16) // (hi - lo)
+        scaled = t * (size - 1)
+        base = np.minimum(scaled >> 16, size - 2)
+        hi_w = np.minimum(scaled - (base << 16), 65535)
+        return base, (np.minimum(65536 - hi_w, 65535), hi_w)
+
+    ir, wr = axis(ys + ((cr * FWD_CR_R + 128) >> 8), fields[4], fields[7])
+    ig, wg = axis(ys - ((cb * FWD_CB_G + 128) >> 8) - ((cr * FWD_CR_G + 128) >> 8), fields[5], fields[8])
+    ib, wb = axis(ys + ((cb * FWD_CB_B + 128) >> 8), fields[6], fields[9])
+    first = (ib * size + ig) * size + ir
+    rgb = np.zeros((*y.shape, 3), dtype=np.uint32)
+    for z in range(2):
+        for g in range(2):
+            for r in range(2):
+                weight = ((wr[r] * wg[g]) >> 16) * wb[z] >> 16
+                sample = table[first + (z * size + g) * size + r]
+                rgb += sample * weight[..., None] >> 16
+    red, green, blue = np.moveaxis(np.minimum(rgb >> 8, 255).astype(np.int32), -1, 0)
+
+    def channel(r, g, b, offset, high):
+        return np.clip(offset + ((red*r + green*g + blue*b + 8192) >> 14), 16, high)
+
+    y = channel(REV_Y_R, REV_Y_G, REV_Y_B, Y_OFFSET, Y_OFFSET + Y_SPAN)
+    c = np.empty_like(c)
+    for i, values in enumerate((channel(REV_CB_R, REV_CB_G, REV_CB_B, C_OFFSET, 240),
+                                channel(REV_CR_R, REV_CR_G, REV_CR_B, C_OFFSET, 240))):
+        # An odd trailing pixel owns the last pair.
+        c[:, i::2] = values[:, ::2]
+        pairs = values.shape[1] // 2
+        c[:, i:2*pairs:2] = (values[:, :2*pairs:2] + values[:, 1::2]) >> 1
+    return y, c
+
+
 def apply_frame_int(block_data, y_plane, c_plane, width, height, stride_y, stride_c,
                     x0=0, y0=0, base_y=None, base_c=None):
     """The exact frame contract the ARM core implements, as host reference.
 
     Processes chroma pairs: both pixels of a pair are converted independently
-    and the output Cb/Cr pair is the rounded average of the two results. An
+    and the output Cb/Cr pair is the floor average of the two results. An
     odd trailing pixel writes its own chroma to both bytes. The window starts
     at (x0, y0); base_y/base_c override the untouched-output bytes (the core
     leaves bytes outside the window at whatever the output planes held).
     Returns the new (y_plane, c_plane) as bytearrays.
     """
+    import numpy as np
+    fields = _validated_header(block_data)
+    table = np.frombuffer(block_data, dtype='<u2', offset=BINARY_HEADER.size).reshape(-1, 3)
+    if min(x0, y0, width, height) < 0:
+        raise CubeError('negative frame window')
     y_out = bytearray(base_y if base_y is not None else y_plane)
     c_out = bytearray(base_c if base_c is not None else c_plane)
-    for row in range(y0, y0 + height):
-        y_row = row * stride_y
-        c_row = row * stride_c
-        x = x0
-        while x + 1 < x0 + width:
-            cb, cr = c_plane[c_row + x], c_plane[c_row + x + 1]
-            first = lut_effect_int(block_data, y_plane[y_row + x], cb, cr)
-            second = lut_effect_int(block_data, y_plane[y_row + x + 1], cb, cr)
-            y_out[y_row + x] = first[0]
-            y_out[y_row + x + 1] = second[0]
-            c_out[c_row + x] = (first[1] + second[1]) >> 1
-            c_out[c_row + x + 1] = (first[2] + second[2]) >> 1
-            x += 2
-        if width & 1:
-            cb, cr = c_plane[c_row + x], c_plane[c_row + x + 1]
-            single = lut_effect_int(block_data, y_plane[y_row + x], cb, cr)
-            y_out[y_row + x] = single[0]
-            c_out[c_row + x] = single[1]
-            c_out[c_row + x + 1] = single[2]
+    if not width or not height:
+        return y_out, c_out
+
+    def window(buf, stride, n):
+        if isinstance(buf, (list, tuple)):
+            buf = bytes(buf)
+        if x0 + n > stride or len(buf) < (y0 + height - 1) * stride + x0 + n:
+            raise CubeError('frame window exceeds plane or pitch')
+        return np.ndarray((height, n), np.uint8, buffer=buf, offset=y0*stride + x0, strides=(stride, 1))
+
+    chroma_width = width + (width & 1)
+    y_in, c_in = window(y_plane, stride_y, width), window(c_plane, stride_c, chroma_width)
+    y_dst, c_dst = window(y_out, stride_y, width), window(c_out, stride_c, chroma_width)
+    rows = max(1, 65536 // width)
+    for start in range(0, height, rows):
+        slab = slice(start, start + rows)
+        y_dst[slab], c_dst[slab] = _wl3l_block(fields, table, y_in[slab], c_in[slab])
     return y_out, c_out
 
 
