@@ -1,5 +1,5 @@
 """Comprehensive build matrix, conflict validation, and Unicorn ARM CPU emulation tests
-for all 23+ Wonder Lantern Z fc C 1.81 presets (including M4 C-payload modules)."""
+for all Wonder Lantern Z fc C 1.81 presets (including M4 C-payload modules)."""
 import struct
 import sys
 import unittest
@@ -22,8 +22,7 @@ from zfc_extensions.features.modules import evr_hook, imu_hook
 from zfc_extensions.features.photo import af_tracker_payload, film_grain_payload, focus_lock_payload
 from zfc_extensions.platform import profile as camera_profile, zfc_181
 
-STOCK_CONTAINER = ROOT.parent / 'firmware' / 'Z_fc_0181.bin'
-STOCK_EG_CACHE = ROOT.parent / 'unpacked' / 'zfc_eg.bin'
+from stock_fixture import load_eg
 
 # Shared Z fc C 1.81 native addresses (Capstone-verified)
 POOL_ALLOC = 0x1020DA74
@@ -53,12 +52,6 @@ IMU_ROOT = 0xC1807DDC
 POOL = 0xD0000000
 STACK = 0xE0010000
 RET_SENTINEL = 0xE0001000
-
-
-def load_eg():
-    if STOCK_EG_CACHE.exists():
-        return zfc_181.StockImage(STOCK_EG_CACHE.read_bytes()).data
-    return zfc_181.load_source(STOCK_CONTAINER)
 
 
 class ModuleHarness:
@@ -264,18 +257,14 @@ class ModuleHarness:
         return uc.reg_read(UC_ARM_REG_R0)
 
 
-class TestZfcM4AndMatrix(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.eg = load_eg()
-        cls.prof = camera_profile.get()
-        cls.resident = card.build_resident(cls.eg)
-        cls.fns = {k: int(v, 16) for k, v in cls.resident.report['features']['card_loader']['functions'].items()}
-
+class TestStandaloneModules(unittest.TestCase):
     def test_01_preset_resolution_and_conflicts(self):
-        # Full contains all 23 features
+        # Full contains all 24 features
         _, full_feats = build_mod.resolve_presets(['full'])
-        self.assertEqual(len(full_feats), 23)
+        self.assertEqual(len(full_feats), 24)
+        self.assertIn('custom-disp', full_feats)
+        self.assertNotIn('liveview-dual', full_feats)
+        self.assertNotIn('level-type-a', full_feats)
         self.assertIn('gyro-evr', full_feats)
         self.assertIn('nef-menu', full_feats)
         self.assertNotIn('imu-embedding', full_feats)
@@ -284,18 +273,20 @@ class TestZfcM4AndMatrix(unittest.TestCase):
         _, feats = build_mod.resolve_presets(['full', 'imu-embedding'])
         self.assertIn('imu-embedding', feats)
         self.assertNotIn('gyro-evr', feats)
-        self.assertEqual(len(feats), 23)
+        self.assertEqual(len(feats), 24)
 
         # full + nef-uncompressed / nef-compressed automatically replaces nef-menu
         for fixed in ('nef-uncompressed', 'nef-compressed'):
             _, feats = build_mod.resolve_presets(['full', fixed])
             self.assertIn(fixed, feats)
             self.assertNotIn('nef-menu', feats)
-            self.assertEqual(len(feats), 23)
+            self.assertEqual(len(feats), 24)
 
         # Mutually exclusive / missing dependency rejections
         for bad in (
             ['gyro-evr', 'imu-embedding'],
+            ['custom-disp', 'liveview-dual'],
+            ['custom-disp', 'level-type-a', 'focus-lock'],
             ['level-type-a'],
             ['nef-uncompressed', 'nef-compressed'],
             ['nef-menu', 'nef-uncompressed'],
@@ -306,110 +297,6 @@ class TestZfcM4AndMatrix(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     build_mod.resolve_presets(bad)
-
-    def test_02_card_builds_menu_tab_no_banner_and_decoupled_menu(self):
-        # 2a. Full 23-feature --card --menu-tab
-        patch, report = card.build_card(self.eg, ['full'], self.resident, menu_tab=True)
-        blob = card.pack(patch)
-        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob, self.resident.identity):
-            self.assertTrue(chk.ok, f'full --menu-tab: {chk.problems}')
-        self.assertEqual(len(report['enabled_features']), 23)
-        self.assertIn('menu_tab', report['features'])
-        self.assertIn('ready_banner', report['features'])
-
-        # 2b. Full 23-feature --card --no-banner (exercises non-overlay focus-lock + level-type-a draw path!)
-        patch_nb, report_nb = card.build_card(self.eg, ['full'], self.resident, ready_banner=False)
-        blob_nb = card.pack(patch_nb)
-        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_nb, self.resident.identity):
-            self.assertTrue(chk.ok, f'full --no-banner: {chk.problems}')
-        self.assertNotIn('ready_banner', report_nb['features'])
-        self.assertTrue(report_nb['features']['focus_lock']['level_type'])
-
-        # 2c. Menu features WITHOUT shutter-sound: menu framework present, shutter_sound absent!
-        patch_ns, report_ns = card.build_card(self.eg, ['aspect-profiles', 'photo-zebra', 'date-stamp'], self.resident)
-        blob_ns = card.pack(patch_ns)
-        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_ns, self.resident.identity):
-            self.assertTrue(chk.ok, f'no-sound menu: {chk.problems}')
-        self.assertIn('menu_framework', report_ns['features'])
-        self.assertNotIn('shutter_sound', report_ns['features'])
-
-        # 2d. Non-menu features only: menu framework absent!
-        patch_nm, report_nm = card.build_card(self.eg, ['m900', 'mtp-fast', 'wifi-5ghz', 'focal-length'], self.resident)
-        blob_nm = card.pack(patch_nm)
-        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_nm, self.resident.identity):
-            self.assertTrue(chk.ok, f'non-menu: {chk.problems}')
-        self.assertNotIn('menu_framework', report_nm['features'])
-
-    def test_03_direct_eg_builds_matrix(self):
-        import binascii
-        direct_combos = [
-            (['full'], False),
-            (['full'], True),
-            (['full', 'imu-embedding'], False),
-            (['gyro-evr'], False),
-            (['imu-embedding'], False),
-            (['af-tracker'], False),
-            (['focus-lock'], False),
-            (['focus-lock', 'level-type-a'], False),
-        ]
-        for presets, mtab in direct_combos:
-            with self.subTest(presets=presets, menu_tab=mtab):
-                out, report = build_mod.build(self.eg, presets, card=False, menu_tab=mtab)
-                self.assertLessEqual(len(out), zfc_181.CAPACITY)
-                # Verify Nikon EG CRC-16/XMODEM residue is zero!
-                self.assertEqual(binascii.crc_hqx(out, 0), 0, f'Bad EG CRC-16 for {presets}')
-                # Verify reverse-restore check on the stock body portion!
-                chk = restore_check.check_resident(self.eg, out[:len(self.eg)], report)
-                self.assertTrue(chk.ok, f'Direct EG restore_check failed for {presets}: {chk.problems}')
-                if 'focus-lock' in report['enabled_features']:
-                    # Direct EG uses IMU-task loader for WL-FOCUS.CFG
-                    self.assertIn('imu_hook', report['features'])
-                    self.assertIn('IMU task', report['features']['focus_lock']['settings_load'])
-
-    def test_04_unicorn_full23_boot_and_imu_takeover(self):
-        """Boot the FULL 23-feature --card --menu-tab ZFC/WL.PATCH in Unicorn and verify atomic IMU takeover!"""
-        from test_zfc_card_loader import ZfcCamera, SENTINEL_SUCCESS, SENTINEL_FAILURE
-        patch, report = card.build_card(self.eg, ['full'], self.resident, menu_tab=True)
-        blob = card.pack(patch)
-        cam = ZfcCamera(self.resident.image, self.fns, {'A:\\ZFC\\WL.PATCH': blob})
-        # Add mocks for native services invoked by the 4 on_load callbacks (without duplicating existing hooks!)
-        extra_services = {
-            MEMCPY_ARM: lambda: (cam.uc.mem_write(cam.r(UC_ARM_REG_R0), bytes(cam.uc.mem_read(cam.r(UC_ARM_REG_R1), cam.r(UC_ARM_REG_R2)))) or cam.r(UC_ARM_REG_R0)),
-            FS_OPEN_3: lambda: -1,
-            FS_OPEN_2: lambda: -1,
-            FS_CLOSE: lambda: 0,
-            GET_PROPERTY: lambda: 0,
-        }
-        for addr, fn in extra_services.items():
-            if addr not in cam.services:
-                cam.services[addr] = fn
-                cam.uc.hook_add(UC_HOOK_CODE, cam._service, begin=addr, end=addr)
-
-        for _ in range(cl.START):
-            self.assertEqual(cam.tick(), SENTINEL_SUCCESS)
-
-        log = cam.files.get('A:\\ZFC\\WL.LOG', b'').decode('ascii')
-        self.assertIn('WL.PATCH S=01', log, f'Full 23-feature load failed: {log!r}')
-        self.assertIn('V=0205', log)
-
-        # Mirror patched DRAM alias back into executable code space so 0x10219842 now runs WL.PATCH's imu_hook!
-        cam.sync_dram_to_code()
-        # Verify the u32 at 0x10219840 changed from stock 0xF7FF3020 to 0xF8DF3020 (checked by gyro_evr.c & imu_embedding.c!)
-        word_9840 = struct.unpack('<I', cam.uc.mem_read(0x10219840, 4))[0]
-        self.assertEqual(word_9840, 0xF8DF3020)
-
-        # Execute post-takeover IMU tick (success path): must replay `ldr r0, [r4, #4]` and land at 0x1021984C!
-        cam.accel = 1
-        self.assertEqual(cam.tick(), SENTINEL_SUCCESS)
-        self.assertEqual(cam.r(UC_ARM_REG_R0), cam.imu_ctx_ptr)
-        self.assertEqual(cam.r(UC_ARM_REG_R4), self.prof.data['imu_root'])
-        self.assertEqual(cam.r(UC_ARM_REG_R5), 0xCAFEBABE)
-
-        # Execute post-takeover IMU tick (failure path): must land at 0x102197B6 with r4/r5 preserved!
-        cam.accel = 0
-        self.assertEqual(cam.tick(), SENTINEL_FAILURE)
-        self.assertEqual(cam.r(UC_ARM_REG_R4), self.prof.data['imu_root'])
-        self.assertEqual(cam.r(UC_ARM_REG_R5), 0xCAFEBABE)
 
     def test_05_unicorn_gyro_evr_icm42605_polarity_guard(self):
         """Verify gyro_evr.c safely refuses accel-only Z fc (IMU_ROOT[0]==0) and arms on ICM-42605 (IMU_ROOT[0]==1)."""
@@ -572,8 +459,121 @@ class TestZfcM4AndMatrix(unittest.TestCase):
         self.assertNotEqual(out1, src)
         self.assertNotEqual(out1, out2)
 
+
+class TestZfcM4AndMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.eg = load_eg()
+        cls.prof = camera_profile.get()
+        cls.resident = card.build_resident(cls.eg)
+        cls.fns = {k: int(v, 16) for k, v in cls.resident.report['features']['card_loader']['functions'].items()}
+
+    def test_02_card_builds_menu_tab_no_banner_and_decoupled_menu(self):
+        # 2a. Full 24-feature --card --menu-tab
+        patch, report = card.build_card(self.eg, ['full'], self.resident, menu_tab=True)
+        blob = card.pack(patch)
+        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob, self.resident.identity):
+            self.assertTrue(chk.ok, f'full --menu-tab: {chk.problems}')
+        self.assertEqual(report['enabled_features'], list(build_mod.FULL_FEATURES))
+        self.assertIn('menu_tab', report['features'])
+        self.assertIn('ready_banner', report['features'])
+
+        # 2b. Full 24-feature --card --no-banner (exercises non-overlay focus-lock + level-type-a draw path!)
+        patch_nb, report_nb = card.build_card(self.eg, ['full'], self.resident, ready_banner=False)
+        blob_nb = card.pack(patch_nb)
+        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_nb, self.resident.identity):
+            self.assertTrue(chk.ok, f'full --no-banner: {chk.problems}')
+        self.assertNotIn('ready_banner', report_nb['features'])
+        self.assertTrue(report_nb['features']['focus_lock']['level_type'])
+
+        # 2c. Menu features WITHOUT shutter-sound: menu framework present, shutter_sound absent!
+        patch_ns, report_ns = card.build_card(self.eg, ['aspect-profiles', 'photo-zebra', 'date-stamp'], self.resident)
+        blob_ns = card.pack(patch_ns)
+        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_ns, self.resident.identity):
+            self.assertTrue(chk.ok, f'no-sound menu: {chk.problems}')
+        self.assertIn('menu_framework', report_ns['features'])
+        self.assertNotIn('shutter_sound', report_ns['features'])
+
+        # 2d. Non-menu features only: menu framework absent!
+        patch_nm, report_nm = card.build_card(self.eg, ['m900', 'mtp-fast', 'wifi-5ghz', 'focal-length'], self.resident)
+        blob_nm = card.pack(patch_nm)
+        for chk in restore_check.verify_kit(self.eg, self.resident.image, self.resident.report, blob_nm, self.resident.identity):
+            self.assertTrue(chk.ok, f'non-menu: {chk.problems}')
+        self.assertNotIn('menu_framework', report_nm['features'])
+
+    def test_03_direct_eg_builds_matrix(self):
+        import binascii
+        direct_combos = [
+            (['full'], False),
+            (['full'], True),
+            (['full', 'imu-embedding'], False),
+            (['gyro-evr'], False),
+            (['imu-embedding'], False),
+            (['af-tracker'], False),
+            (['focus-lock'], False),
+            (['focus-lock', 'level-type-a'], False),
+        ]
+        for presets, mtab in direct_combos:
+            with self.subTest(presets=presets, menu_tab=mtab):
+                out, report = build_mod.build(self.eg, presets, card=False, menu_tab=mtab)
+                self.assertLessEqual(len(out), zfc_181.CAPACITY)
+                # Verify Nikon EG CRC-16/XMODEM residue is zero!
+                self.assertEqual(binascii.crc_hqx(out, 0), 0, f'Bad EG CRC-16 for {presets}')
+                # Verify reverse-restore check on the stock body portion!
+                chk = restore_check.check_resident(self.eg, out[:len(self.eg)], report)
+                self.assertTrue(chk.ok, f'Direct EG restore_check failed for {presets}: {chk.problems}')
+                if 'focus-lock' in report['enabled_features']:
+                    # Direct EG uses IMU-task loader for WL-FOCUS.CFG
+                    self.assertIn('imu_hook', report['features'])
+                    self.assertIn('IMU task', report['features']['focus_lock']['settings_load'])
+
+    def test_04_unicorn_full24_boot_and_imu_takeover(self):
+        """Boot the FULL 24-feature --card --menu-tab ZFC/WL.PATCH in Unicorn and verify atomic IMU takeover!"""
+        from test_zfc_card_loader import ZfcCamera, SENTINEL_SUCCESS, SENTINEL_FAILURE
+        patch, report = card.build_card(self.eg, ['full'], self.resident, menu_tab=True)
+        blob = card.pack(patch)
+        cam = ZfcCamera(self.resident.image, self.fns, {'A:\\ZFC\\WL.PATCH': blob})
+        # Add mocks for native services invoked by the 4 on_load callbacks (without duplicating existing hooks!)
+        extra_services = {
+            MEMCPY_ARM: lambda: (cam.uc.mem_write(cam.r(UC_ARM_REG_R0), bytes(cam.uc.mem_read(cam.r(UC_ARM_REG_R1), cam.r(UC_ARM_REG_R2)))) or cam.r(UC_ARM_REG_R0)),
+            FS_OPEN_3: lambda: -1,
+            FS_OPEN_2: lambda: -1,
+            FS_CLOSE: lambda: 0,
+            GET_PROPERTY: lambda: 0,
+        }
+        for addr, fn in extra_services.items():
+            if addr not in cam.services:
+                cam.services[addr] = fn
+                cam.uc.hook_add(UC_HOOK_CODE, cam._service, begin=addr, end=addr)
+
+        for _ in range(cl.START):
+            self.assertEqual(cam.tick(), SENTINEL_SUCCESS)
+
+        log = cam.files.get('A:\\ZFC\\WL.LOG', b'').decode('ascii')
+        self.assertIn('WL.PATCH S=01', log, f'Full 24-feature load failed: {log!r}')
+        self.assertIn('V=0205', log)
+
+        # Mirror patched DRAM alias back into executable code space so 0x10219842 now runs WL.PATCH's imu_hook!
+        cam.sync_dram_to_code()
+        # Verify the u32 at 0x10219840 changed from stock 0xF7FF3020 to 0xF8DF3020 (checked by gyro_evr.c & imu_embedding.c!)
+        word_9840 = struct.unpack('<I', cam.uc.mem_read(0x10219840, 4))[0]
+        self.assertEqual(word_9840, 0xF8DF3020)
+
+        # Execute post-takeover IMU tick (success path): must replay `ldr r0, [r4, #4]` and land at 0x1021984C!
+        cam.accel = 1
+        self.assertEqual(cam.tick(), SENTINEL_SUCCESS)
+        self.assertEqual(cam.r(UC_ARM_REG_R0), cam.imu_ctx_ptr)
+        self.assertEqual(cam.r(UC_ARM_REG_R4), self.prof.data['imu_root'])
+        self.assertEqual(cam.r(UC_ARM_REG_R5), 0xCAFEBABE)
+
+        # Execute post-takeover IMU tick (failure path): must land at 0x102197B6 with r4/r5 preserved!
+        cam.accel = 0
+        self.assertEqual(cam.tick(), SENTINEL_FAILURE)
+        self.assertEqual(cam.r(UC_ARM_REG_R4), self.prof.data['imu_root'])
+        self.assertEqual(cam.r(UC_ARM_REG_R5), 0xCAFEBABE)
+
     def test_10_all_blx_targets_valid_and_plut_opens_zfc_lut_on_real_rom(self):
-        """Regression guard: every BLX target in Resident EG and Full23+MenuTab WL.PATCH must be a
+        """Regression guard: every BLX target in Resident EG and Full24+MenuTab WL.PATCH must be a
         genuine Z fc stock function entry (exact ARM/Thumb mode), and photo-lut must call real FS_OPEN
         (0x102C63D4) with A:\\ZFC\\LUT\\LUT01.YF4 when executing against real stock Z fc ROM."""
         from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB, CS_MODE_ARM
@@ -648,7 +648,7 @@ class TestZfcM4AndMatrix(unittest.TestCase):
 
         check_blx('Resident EG', self.resident.image[0x747980:0x748EA4], 0x10767980)
         patch, report = card.build_card(eg, ['full'], self.resident, menu_tab=True)
-        check_blx('Full23+MenuTab WL.PATCH', patch.tail, card.LINK_BASE)
+        check_blx('Full24+MenuTab WL.PATCH', patch.tail, card.LINK_BASE)
 
         # Execute plut_open_slot(1) against REAL stock Z fc ROM bytes and confirm FS_OPEN (0x102C63D4)
         entry = (int(report['features']['photo_lut']['hook'], 16) & ~1) + 36

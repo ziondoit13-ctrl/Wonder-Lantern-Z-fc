@@ -17,19 +17,13 @@ from zfc_extensions import build as build_mod, card, restore_check
 from zfc_extensions.features.card import loader as cl
 from zfc_extensions.platform import profile as camera_profile, zfc_181
 
-STOCK_CONTAINER = ROOT.parent / 'firmware' / 'Z_fc_0181.bin'
-STOCK_EG_CACHE = ROOT.parent / 'unpacked' / 'zfc_eg.bin'
+from stock_fixture import load_eg, stock_container
+
 POOL = 0xD0000000
 STACK = 0xE0010000
 SUCCESS = cl.SUCCESS
 SENTINEL_SUCCESS = cl.IMU_SUCCESS
 SENTINEL_FAILURE = cl.FAILURE
-
-
-def load_eg():
-    if STOCK_EG_CACHE.exists():
-        return zfc_181.StockImage(STOCK_EG_CACHE.read_bytes()).data
-    return zfc_181.load_source(STOCK_CONTAINER)
 
 
 class ZfcCamera:
@@ -242,9 +236,11 @@ class TestZfcWonderLantern(unittest.TestCase):
         self.assertEqual(self.prof.verify(self.eg), [])
 
     def test_02_container_decode_matches_eg(self):
-        if STOCK_CONTAINER.exists():
-            eg = zfc_181.extract_eg(STOCK_CONTAINER.read_bytes())
-            self.assertEqual(eg, self.eg)
+        container = stock_container()
+        if not container.is_file():
+            self.skipTest('stock container required for decode comparison')
+        eg = zfc_181.extract_eg(container.read_bytes())
+        self.assertEqual(eg, self.eg)
 
     def test_03_resident_restore_check(self):
         chk = restore_check.check_resident(self.eg, self.resident.image, self.resident.report)

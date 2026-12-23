@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,13 +26,14 @@ def build_module(src_dir: Path, c_file: str, out_py: Path, *,
                  doc_name=None, include_dirs=(), ld_path: Path | None = None,
                  forbid_data=False):
     tc = find_toolchain()
-    gcc = str(tc / 'arm-none-eabi-gcc.exe')
-    readelf = str(tc / 'arm-none-eabi-readelf.exe')
-    objcopy = str(tc / 'arm-none-eabi-objcopy.exe')
-    nm = str(tc / 'arm-none-eabi-nm.exe')
-    size_bin = str(tc / 'arm-none-eabi-size.exe')
+    suffix = '.exe' if sys.platform == 'win32' else ''
 
-    ver = subprocess.run([gcc, '-dumpversion'], capture_output=True, text=True, check=True).stdout.strip()
+    def tool(name):
+        return str(tc / f'arm-none-eabi-{name}{suffix}')
+
+    gcc, readelf, objcopy, nm, size_bin = map(tool, ('gcc', 'readelf', 'objcopy', 'nm', 'size'))
+
+    ver = subprocess.run([gcc, '-dumpfullversion', '-dumpversion'], capture_output=True, text=True, check=True).stdout.strip()
     ld_file = ld_path or (src_dir / 'module.ld')
     ld_text = ld_file.read_text(encoding='utf-8')
     c_path = src_dir / c_file
@@ -72,7 +74,8 @@ def build_module(src_dir: Path, c_file: str, out_py: Path, *,
         # Position-independence verification: re-link at 0x10000 and verify byte-for-byte identity
         shift_ld = tmp / 'shift.ld'
         shift_text = re.sub(r'(?m)^(\s*\.\s*=\s*)0;', r'\g<1>0x10000;', ld_text)
-        assert shift_text != ld_text, f'Could not shift origin in {ld_file}'
+        if shift_text == ld_text:
+            raise ValueError(f'Could not shift origin in {ld_file}')
         shift_ld.write_text(shift_text, encoding='utf-8')
         elf1 = tmp / 'm1.elf'
         bin1 = tmp / 'm1.bin'
