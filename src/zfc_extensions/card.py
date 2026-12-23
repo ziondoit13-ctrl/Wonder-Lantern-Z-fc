@@ -186,24 +186,60 @@ def build_resident(source, *, with_banner=True, unified_cjk=True):
     plan, symbols, _ = _resident_plan(source, identity, with_banner=with_banner, unified_cjk=unified_cjk)
     image, report = plan.finish()
     capabilities = _capabilities()
+    capabilities['unified_cjk'] = bool(unified_cjk)
     report.update(card_resident=True, resident_id=hex(identity), banner=BANNER[:-1].decode(),
                   resident_symbols={k: hex(v) for k, v in symbols.items()},
                   capabilities=capabilities)
     return Resident(identity, image, symbols, capabilities, report)
 
 
+def _resident_info(image, symbols):
+    """Cross-check the ABI table actually used by the resident loader."""
+    from .platform.fonts import FONT_COUNT
+
+    def offset(address, size):
+        pos = address - BASE
+        if pos < 0 or pos % 4 or pos + size > len(image) - 2:
+            raise ValueError(f'Resident symbol at {address:#x} is outside the aligned EG body')
+        return pos
+
+    fmt = struct.Struct(f'<{len(card_loader.INFO_FIELDS)}I')
+    pos = offset(symbols['loader_info'], fmt.size)
+    info = dict(zip(card_loader.INFO_FIELDS, fmt.unpack_from(image, pos)))
+    if info['abi'] != card_loader.INIT_ABI or info['size'] < fmt.size:
+        raise ValueError('Incompatible resident loader ABI')
+    if info['symbols'] != symbols['symbol_table'] or info['cjk_font_table'] != symbols['cjk_font_table']:
+        raise ValueError('Resident symbol addresses do not match the EG loader')
+    offset(info['symbols'], 4)
+    if info['cjk_font_table']:
+        offset(info['cjk_font_table'], 4 * FONT_COUNT)
+    return info
+
+
 def load_resident(image_path, report_path):
     report = json.loads(Path(report_path).read_text(encoding='utf-8'))
-    if not report.get('card_resident'):
+    if not isinstance(report, dict) or report.get('card_resident') is not True:
         raise ValueError(f'{report_path} is not a resident EG report')
     capabilities = report.get('capabilities')
-    if not capabilities or capabilities.get('format') != FORMAT:
+    if not isinstance(capabilities, dict) or capabilities.get('format') != FORMAT:
         raise ValueError('Resident EG has an incompatible loader format')
+    expected = _capabilities()
+    for key in ('model', 'host_firmware', 'init_abi'):
+        if key in capabilities and capabilities[key] != expected[key]:
+            raise ValueError(f'Incompatible resident {key}')
+    try:
+        identity = int(report['resident_id'], 16)
+        symbols = {k: int(v, 16) for k, v in report['resident_symbols'].items()}
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f'{report_path} has an invalid resident ID or symbol table') from exc
+    if not {'cjk_font_table', 'symbol_table', 'loader_info'} <= symbols.keys():
+        raise ValueError(f'{report_path} is missing required resident symbols')
     image = Path(image_path).read_bytes()
-    if hashlib.sha256(image).hexdigest() != report['sha256']:
+    if hashlib.sha256(image).hexdigest() != report.get('sha256'):
         raise ValueError(f'{image_path} does not match {report_path}')
-    symbols = {k: int(v, 16) for k, v in report['resident_symbols'].items()}
-    return Resident(int(report['resident_id'], 16), image, symbols, capabilities, report)
+    if _resident_info(image, symbols)['resident_id'] != identity:
+        raise ValueError('Resident ID does not match the EG loader')
+    return Resident(identity, image, symbols, capabilities, report)
 
 
 def _check_overlaps(edits):

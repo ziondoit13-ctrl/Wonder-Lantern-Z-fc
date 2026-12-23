@@ -1,5 +1,7 @@
 """Host and assembled loader checks using synthetic card records, no Nikon input."""
 import binascii
+import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 import struct
@@ -164,6 +166,59 @@ class CardFormat(unittest.TestCase):
 
 
 class OutputSafety(unittest.TestCase):
+    def test_json_and_loader_must_agree_even_if_image_hash_matches(self):
+        from test_plan import make_plan
+
+        plan = make_plan()
+        plan.image.read.side_effect = None
+        plan.image.read.return_value = loader.IMU_STOCK
+        plan.image.words.return_value = (0,)
+        font = plan.alloc(bytes(24 * 4))
+        table = plan.alloc(loader.pack_symbol_table([('cjk_font_table', font, 96)]))
+        loader.add(plan, IDENTITY, cjk_font_table=font, symbol_table=table)
+        image = plan.source[:-2] + plan.tail + bytes(2)
+        symbols = dict(cjk_font_table=hex(font), symbol_table=hex(table),
+                       loader_info=plan.features['card_loader']['info'])
+        valid = dict(card_resident=True, sha256=hashlib.sha256(image).hexdigest(),
+                     resident_id=hex(IDENTITY), resident_symbols=symbols, capabilities=card._capabilities())
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, report = Path(tmp, 'eg.bin'), Path(tmp, 'eg.json')
+            binary.write_bytes(image)
+            report.write_text(json.dumps(valid))
+            resident = card.load_resident(binary, report)
+            self.assertEqual(resident.identity, IDENTITY)
+            self.assertEqual(resident.symbols['cjk_font_table'], font)
+            for bad in ([], {}, dict(valid, capabilities=1), dict(valid, resident_id='0x0'),
+                        dict(valid, resident_id=None), dict(valid, resident_symbols={}),
+                        dict(valid, capabilities=dict(valid['capabilities'], model='another model')),
+                        *(dict(valid, resident_symbols=dict(symbols, **{k: '0x0'})) for k in symbols),
+                        dict(valid, resident_symbols=dict(symbols, loader_info=hex(font)))):
+                report.write_text(json.dumps(bad))
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    card.load_resident(binary, report)
+
+    def test_missing_font_table_must_not_be_used_as_a_pointer(self):
+        from zfc_extensions.features.menu import cjk_fonts
+
+        plan = SimpleNamespace(card=True, resident={'cjk_font_table': 0})
+        with self.assertRaisesRegex(ValueError, 'unified CJK'):
+            cjk_fonts.add(plan, {})
+
+    def test_incomplete_file_write_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            new = Path(tmp, 'partial')
+            real_open = Path.open
+
+            def short_write(path, *args):
+                handle = real_open(path, *args)
+                write = handle.write
+                handle.write = lambda contents: write(contents[:-1])
+                return handle
+
+            with patch.object(Path, 'open', short_write), self.assertRaisesRegex(OSError, 'Incomplete'):
+                write_new_files(((new, b'content'),))
+            self.assertFalse(new.exists())
+
     def test_patch_only_never_creates_a_resident(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(card, 'build_resident') as build:
             folder = Path(tmp)

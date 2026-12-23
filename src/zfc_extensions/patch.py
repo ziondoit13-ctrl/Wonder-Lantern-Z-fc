@@ -97,7 +97,8 @@ def write_new_files(files):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('xb') as output:
                 created.append(path)
-                output.write(content)
+                if output.write(content) != len(content):
+                    raise OSError(f'Incomplete write to {path}')
     except BaseException:
         for path in reversed(created):
             path.unlink(missing_ok=True)

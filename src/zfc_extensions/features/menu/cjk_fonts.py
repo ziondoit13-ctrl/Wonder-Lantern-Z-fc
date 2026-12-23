@@ -23,7 +23,7 @@ def add(plan, functions, common=False):
     if 'cjk_font_table' in functions:
         return functions['cjk_font_table']
     if getattr(plan, 'card', False):
-        if 'cjk_font_table' not in plan.resident:
+        if not plan.resident.get('cjk_font_table'):
             raise ValueError('Card build requires a resident EG built with unified CJK fonts')
         functions['cjk_font_table'] = plan.resident['cjk_font_table']
         return functions['cjk_font_table']

@@ -155,7 +155,10 @@ class Memory:
 
 def verify_kit(stock, resident_image, resident_report, patch_blob, resident_id):
     prof = camera_profile.get()
-    res_check = check_resident(stock, resident_image, resident_report)
+    try:
+        res_check = check_resident(stock, resident_image, resident_report)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError('Invalid resident edit or memory range in the JSON report') from exc
     tail_base = 0xD0000000
     mem = Memory(resident_image, tail_bases=(tail_base,), profile=prof)
     orig_code = bytes(mem.code)
