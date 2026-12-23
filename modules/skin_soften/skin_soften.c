@@ -147,47 +147,7 @@ static u8 *pool_acquire(u32 bytes, u32 **out_wrapper, u32 *out_idx)
     return (u8 *)0;
 }
 
-static u32 translate(u32 va)
-{
-    u32 cpsr, par = va;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    __asm__ volatile ("cpsid i" ::: "memory");
-    __asm__ volatile ("mcr p15, 0, %0, c7, c8, 1\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0" : "+r"(par) :: "memory");
-    if (!(cpsr & 0x80u))
-        __asm__ volatile ("cpsie i" ::: "memory");
-    return par;
-}
-
-static u32 check_pages(u32 begin, u32 end, u32 *first)
-{
-    u32 cpsr, sctlr, ttbcr, kind = 1u;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    if ((cpsr & 31u) != 0x13u && (cpsr & 31u) != 0x1Fu)
-        return 0u;
-    __asm__ volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
-    __asm__ volatile ("mrc p15, 0, %0, c2, c0, 2" : "=r"(ttbcr));
-    if (!(sctlr & 1u) || (ttbcr & 0x80000000u))
-        return 0u;
-    u32 va = begin & ~0xFFFu;
-    while (va < end) {
-        u32 par = translate(va);
-        if (va == (begin & ~0xFFFu))
-            *first = par;
-        u32 pa = (par & 2u) ? (par & 0xFF000000u) | (va & 0x00FFF000u) : par & 0xFFFFF000u;
-        if ((par & 1u) || pa != va)
-            return 0x100u;
-        u32 inner = (par >> 4) & 7u, outer = (par >> 2) & 3u;
-        if (inner == 1u || inner == 3u)
-            return 0x200u;
-        if (inner || outer)
-            kind = 2u;
-        if (par & 2u)
-            va = (va & 0xFF000000u) + 0x01000000u;
-        else
-            va += 0x1000u;
-    }
-    return kind;
-}
+#include "../photo_plane.h"
 
 static u32 f5_div(u32 n, u32 d)
 {
@@ -329,6 +289,10 @@ static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
     c.dtag[0] = c.dtag[1] = -1;
     for (u32 i = 0u; i < 4u; ++i) c.rtag[i] = -1;
 
+    /* Consecutive windows share two of three gradient rows. The maximum
+       below is order-independent, so a ring fits in the existing scratch. */
+    s32 last_active = -2;
+    u32 next_grad = 0u;
     for (s32 r = 0; r < (s32)h; ++r) {
         s32 v = 2 * r + 1 - F5_BLOCK + 8, j = (v >> 3) - 1, fy = v & 7;
         const s16 *a = f5_delta(&c, j > 0 ? j : 0);
@@ -339,31 +303,37 @@ static u32 f5_region(volatile u8 *img, u32 pitch, u32 w, u32 h, const f5_ell *e,
             row[i] = f5_raw(&c, q < 0 ? 0 : q >= (s32)h ? (s32)h - 1 : q);
         }
         if (!f5_alpha_row(&c, e, r)) continue;
-        for (u32 pair = 0u; pair < 3u; ++pair) {
+        u32 first_pair = last_active + 1 == r ? 2u : 0u;
+        last_active = r;
+        for (u32 pair = first_pair; pair < 3u; ++pair) {
             const u8 *uu = row[pair], *vv = row[pair + 1u];
-            u8 *g = c.grad + pair * c.fw;
+            u8 *g = c.grad + next_grad * c.fw;
+            if (++next_grad == 3u) next_grad = 0u;
+            /* Cache each three-column maximum along with the gradient row. */
+            s32 prev = 0, left = 0;
             for (u32 x = 0u; x < w; ++x) {
                 s32 d = vv[x] - uu[x], n = x + 1u < w ? uu[x + 1u] - uu[x] : 0;
                 if (d < 0) d = -d;
                 if (n < 0) n = -n;
-                g[x] = (u8)(d > n ? d : n);
+                s32 here = d > n ? d : n;
+                s32 peak = left > prev ? left : prev;
+                if (x) g[x - 1u] = (u8)(peak > here ? peak : here);
+                left = prev;
+                prev = here;
             }
+            g[w - 1u] = (u8)(left > prev ? left : prev);
         }
+        const u8 *g0 = c.grad, *g1 = g0 + c.fw, *g2 = g1 + c.fw;
         const u8 *cur = row[1];
         volatile u8 *dst = img + (u32)r * pitch;
         for (u32 x = 0u; x < w; ++x) {
             s32 al = c.alpha[x];
             if (!al) continue;
-            s32 edge = 0;
-            for (u32 pair = 0u; pair < 3u; ++pair) {
-                const u8 *g = c.grad + pair * c.fw;
-                s32 m = g[x];
-                if (x && g[x - 1u] > m) m = g[x - 1u];
-                if (x + 1u < w && g[x + 1u] > m) m = g[x + 1u];
-                if (m > edge) edge = m;
-            }
+            s32 edge = g0[x] > g1[x] ? g0[x] : g1[x];
+            if (g2[x] > edge) edge = g2[x];
+            /* At a hard edge the blend weight is zero. Avoid interpolation. */
+            if (edge >= 44) continue;
             s32 gate = 44 - edge;
-            if (gate < 0) gate = 0;
             if (gate > 24) gate = 24;
             s32 op = (s32)F5_DIV24((u32)(al * gate + 12));
             s32 q = 2 * (s32)x + 1 - F5_BLOCK + 8, bx = (q >> 3) - 1, fx = q & 7;
@@ -523,7 +493,7 @@ __attribute__((section(".text.entry"))) u32 skin_soften(const struct call *c)
         }
         if ((format == 1u || format == 2u) && width >= 16u && rows >= 8u &&
             width <= 8192u && rows <= 8192u && pitch >= width && yb &&
-            !((yb | pitch | width) & 3u) && end > yb && !(cb > yb && end > cb)) {
+            !((yb | pitch | width) & 3u) && end > yb && separate_planes(d, format, rows, width, yb, end, cb)) {
             u32 gw = 0u, gh = 0u, n_raw = 0u;
             u32 packed[8];
             if (preview || secondary_full) {

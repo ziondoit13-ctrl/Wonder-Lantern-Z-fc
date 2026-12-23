@@ -1,0 +1,178 @@
+"""Check the three image effects against their actual Cortex-A7 C kernels.
+
+The optional ARM toolchain is used only in a temporary directory. Each small
+entry point calls an existing pure pixel kernel with synthetic planes, keeping
+camera OS, DMA and memory allocation outside the comparison.
+"""
+import hashlib
+from pathlib import Path
+import struct
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from unicorn import UC_HOOK_CODE
+
+from thumb_fixture import CODE, DATA, Thumb
+from zfc_extensions.host import film_grain as grain, skin_soften as skin, soft_focus as soft
+from zfc_extensions.features.photo import film_grain_payload, skin_soften_payload, soft_focus_payload
+
+ROOT = Path(__file__).resolve().parents[1]
+PLANE, SCRATCH, ARG = 0x30000000, 0x31000000, DATA + 256
+GCC = shutil.which('arm-none-eabi-gcc')
+OBJCOPY = shutil.which('arm-none-eabi-objcopy')
+ENTRIES = {
+    'skin_soften': '''return f5_region((u8 *)a[0], a[1], a[2], a[3], (const f5_ell *)a[4],
+                             a[5], a[6], a[7], (u8 *)a[8]);''',
+    'soft_focus': '''return apply_soft((u8 *)a[0], a[1], a[2], a[3], a[4], a[5], a[6], 0);''',
+    'film_grain': '''grain_rows((u8 *)a[0], a[1], a[2], a[3], a[4],
+                             (const u8 *)a[5], (const u8 *)a[6], 0);
+                     return 1;''',
+}
+
+
+def compile_kernel(name):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        source, script, elf, raw = [tmp / f'effect.{ext}' for ext in ('c', 'ld', 'elf', 'bin')]
+        source.write_text(f'#include "{name}.c"\n'
+                          '__attribute__((section(".test"))) u32 run(const u32 *a) {\n'
+                          + ENTRIES[name] + '\n}\n', encoding='utf-8')
+        script.write_text('ENTRY(run)\nSECTIONS { . = ' + hex(CODE) + '; '
+                          '.text : { *(.test) *(.text*) *(.rodata*) } }\n', encoding='utf-8')
+        subprocess.run([GCC, '-mthumb', '-mcpu=cortex-a7', '-mfloat-abi=soft', '-O2', '-std=c11',
+                        '-ffreestanding', '-fno-builtin', '-ffunction-sections', '-fPIE',
+                        '-fno-jump-tables', '-nostdlib', '-Wl,--gc-sections', '-T', str(script),
+                        '-I', str(ROOT / 'modules' / name), str(source), '-o', str(elf)], check=True)
+        subprocess.run([OBJCOPY, '-j', '.text', '-O', 'binary', str(elf), str(raw)], check=True)
+        return raw.read_bytes()
+
+
+def samples(pitch, height, smooth=False):
+    rng = random.Random(181)
+    if smooth:
+        buf = bytearray(rng.randrange(100, 121) for _ in range(pitch * height))
+        if smooth == 'mixed':
+            for y in range(height):
+                start = y * pitch + (y * 3) % (pitch - 8)
+                buf[start:start + 8] = b'\xff\x00' * 4
+        return buf
+    return bytearray(rng.randbytes(pitch * height))
+
+
+def run(code, src, args, *, extra=b'', ell=None, count=False):
+    t = Thumb(code)
+    t.uc.mem_map(PLANE, 0x400000)
+    t.uc.mem_map(SCRATCH, 0x40000)
+    t.uc.mem_write(PLANE, bytes(src))
+    if extra:
+        t.uc.mem_write(SCRATCH, extra)
+    if ell is not None:
+        t.put(ARG, *(ell[k] for k in ('x0', 'x1', 'y0', 'y1', 's', 'u0', 't', 'v0')))
+    t.put(DATA, *args)
+    instructions = 0
+
+    def tick(*_):
+        nonlocal instructions
+        instructions += 1
+
+    if count:
+        t.uc.hook_add(UC_HOOK_CODE, tick)
+    result = t.run(DATA, limit=50_000_000)
+    return t.uc.mem_read(PLANE, len(src)), result, instructions
+
+
+def compare_skin(code, w, h, level, smooth, count=False):
+    pitch = w + 12
+    src = samples(pitch, h, smooth)
+    passes, threshold, k = skin.LEVEL_PARAMS[level]
+    pk = skin.f5_pick(w, h, 2, w - 3, 3, h - 1, skin.F5_BUDGET)
+    base = pk['top'] * pitch + pk['left']
+    args = (PLANE + base, pitch, pk['w'], pk['h'], ARG, passes, threshold, k, SCRATCH)
+    arm, changed, instructions = run(code, src, args, ell=pk['ell'], count=count)
+    expected = skin.f5_region(src, base, pitch, pk['w'], pk['h'], pk['ell'], passes, threshold, k)
+    if changed != expected or src != arm:
+        raise AssertionError(f'F5 pixel mismatch, ARM changed {changed}, host {expected}')
+    return changed, instructions
+
+
+def compare_soft(code, w, h, style, level=2, smooth=False, count=False):
+    pitch = w + 4
+    src = samples(pitch, h, smooth)
+    arm, result, instructions = run(code, src, (SCRATCH, PLANE, pitch, w, h, style, level), count=count)
+    soft.soft_plane(src, w, h, pitch, style, level)
+    if result != 1 or src != arm:
+        raise AssertionError('Soft Focus pixel mismatch')
+    return instructions
+
+
+class Payloads(unittest.TestCase):
+    def test_payloads_and_descriptor_guards(self):
+        for module in (film_grain_payload, skin_soften_payload, soft_focus_payload):
+            with self.subTest(module=module.__name__):
+                self.assertEqual(len(module.CODE), module.SIZE)
+                self.assertEqual(hashlib.sha256(module.CODE).hexdigest(), module.SHA256)
+                t = Thumb(module.CODE)
+                state, ctx, info, desc = DATA + 512, DATA + 1024, DATA + 2048, DATA + 3072
+                t.put(DATA, ARG, ctx, 0x100A621F, state, SCRATCH)
+                t.put(state, 1)
+                t.put(ctx + 0x3A4, info)
+                t.put(info + 0x220, 3)
+                t.put(ARG, desc)
+                for fmt, rows, uv in ((1, 8, PLANE), (1, 8, PLANE - 4), (2, 9, PLANE + 1024)):
+                    t.uc.mem_write(desc, struct.pack('<BxHH4xHH6xII', fmt, 32, 32, 32, rows, PLANE, uv))
+                    self.assertEqual(t.run(DATA), 3, 'invalid plane should return R_DESCRIPTOR')
+
+
+@unittest.skipUnless(GCC and OBJCOPY, 'optional arm-none-eabi-gcc and objcopy required for C pixel tests')
+class ArmEffects(unittest.TestCase):
+    def test_skin_rows_and_edges(self):
+        code = compile_kernel('skin_soften')
+        for size in ((52, 35), (96, 64)):
+            for level in skin.LEVEL_PARAMS:
+                for smooth in (True, False, 'mixed'):
+                    with self.subTest(size=size, level=level, smooth=smooth):
+                        changed, _ = compare_skin(code, *size, level, smooth)
+                        if smooth:
+                            self.assertGreater(changed, 0)
+
+    def test_soft_interpolation_and_clamped_borders(self):
+        code = compile_kernel('soft_focus')
+        for w, h in ((68, 49), (304, 51), (608, 55), (1212, 33), (2412, 21), (4804, 17)):
+            for style in (soft.STYLE_WHITE, soft.STYLE_BLACK):
+                with self.subTest(width=w, style=style):
+                    compare_soft(code, w, h, style)
+        for level in (0, 1, 2):
+            for style in (soft.STYLE_WHITE, soft.STYLE_BLACK):
+                compare_soft(code, 324, 55, style, level, smooth=True)
+
+    def test_grain_bursts_partial_tiles_and_seed(self):
+        code = compile_kernel('film_grain')
+        data = grain.data_blob()
+        seed = 0x12345678
+        for style in (1, 2):
+            for w, h in ((20, 8), (276, 260)):
+                for strength, preview in ((1, True), (6, False)):
+                    with self.subTest(style=style, width=w, strength=strength):
+                        src = samples(w + 8, h)
+                        args = (PLANE, w + 8, w // 4, h, seed | 1, SCRATCH + grain.field_offset(style),
+                                SCRATCH + grain.lut_offset(style, strength, preview))
+                        arm, _, _ = run(code, src, args, extra=data)
+                        self.assertEqual(grain.grain_plane(src, w + 8, w, h, style, strength, preview, seed), arm)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--counts']:
+        kernel = compile_kernel('skin_soften')
+        for smooth in (True, False, 'mixed'):
+            changed, n = compare_skin(kernel, 96, 64, 3, smooth, count=True)
+            print(f'F5 96x64 smooth={smooth} changed={changed} instructions={n}')
+        kernel = compile_kernel('soft_focus')
+        for style, smooth in ((1, False), (2, False), (2, True)):
+            n = compare_soft(kernel, 1212, 32, style, smooth=smooth, count=True)
+            print(f'Soft 1212x32 style={style} smooth={smooth} instructions={n}')
+    else:
+        unittest.main()

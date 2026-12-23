@@ -105,42 +105,7 @@ static void grain_rows(u8 *luma, u32 pitch, u32 words, u32 rows, u32 seed,
     }
 }
 
-static u32 translate(u32 va)
-{
-    u32 cpsr, par = va;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    __asm__ volatile ("cpsid i" ::: "memory");
-    __asm__ volatile ("mcr p15, 0, %0, c7, c8, 1\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0" : "+r"(par) :: "memory");
-    if (!(cpsr & 0x80u))
-        __asm__ volatile ("cpsie i" ::: "memory");
-    return par;
-}
-
-static u32 check_pages(u32 begin, u32 end, u32 *first)
-{
-    u32 cpsr, sctlr, ttbcr, kind = 1u;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    if ((cpsr & 31u) != 0x13u && (cpsr & 31u) != 0x1Fu)
-        return 0u;
-    __asm__ volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
-    __asm__ volatile ("mrc p15, 0, %0, c2, c0, 2" : "=r"(ttbcr));
-    if (!(sctlr & 1u) || (ttbcr & 0x80000000u))
-        return 0u;
-    for (u32 va = begin & ~0xFFFu; va < end; va += 0x1000u) {
-        u32 par = translate(va);
-        if (va == (begin & ~0xFFFu))
-            *first = par;
-        u32 pa = (par & 2u) ? (par & 0xFF000000u) | (va & 0x00FFF000u) : par & 0xFFFFF000u;
-        if ((par & 1u) || pa != va)
-            return 0x100u;
-        u32 inner = (par >> 4) & 7u, outer = (par >> 2) & 3u;
-        if (inner == 1u || inner == 3u)
-            return 0x200u;
-        if (inner || outer)
-            kind = 2u;
-    }
-    return kind;
-}
+#include "../photo_plane.h"
 
 static char *put_number(char *out, u32 value)
 {
@@ -233,7 +198,8 @@ __attribute__((section(".text.entry"))) u32 film_grain(const struct call *c)
             st[ST_SITE] = site;
         }
         if ((format == 1u || format == 2u) && width >= 16u && rows >= 8u && width <= 8192u && rows <= 8192u &&
-            pitch >= width && yb && !((yb | pitch) & 3u) && end > yb && !(cb > yb && end > cb)) {
+            pitch >= width && yb && !((yb | pitch | width) & 3u) && end > yb &&
+            separate_planes(d, format, rows, width, yb, end, cb)) {
             u32 pages = check_pages(yb, end, &par);
             if (!pages) {
                 result = R_MODE;

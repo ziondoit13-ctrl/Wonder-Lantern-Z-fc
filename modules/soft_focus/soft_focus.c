@@ -5,7 +5,7 @@
  * encoder (Z fc C 1.81).
  *
  * Algorithm ported bit-for-bit from WonderLantern Z5 soft_focus/soft_core.h
- * (B109-B110). Host reference: z30_extensions.host.soft_focus.soft_plane.
+ * (B109-B110). Host reference: zfc_extensions.host.soft_focus.soft_plane.
  * Built position-independent with no relocations or GOT/PLT.
  */
 
@@ -135,48 +135,7 @@ static inline void copy_words_out(volatile u32 *dst, const u32 *src, u32 words)
     for (; i < words; ++i) dst[i] = src[i];
 }
 
-static u32 translate(u32 va)
-{
-    u32 cpsr, par = va;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    __asm__ volatile ("cpsid i" ::: "memory");
-    __asm__ volatile ("mcr p15, 0, %0, c7, c8, 1\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0" : "+r"(par) :: "memory");
-    if (!(cpsr & 0x80u))
-        __asm__ volatile ("cpsie i" ::: "memory");
-    return par;
-}
-
-/* 0 = refuse, 1 = uncached normal memory, 2 = cacheable; 0x100 = bad trans; 0x200 = device/SO. */
-static u32 check_pages(u32 begin, u32 end, u32 *first)
-{
-    u32 cpsr, sctlr, ttbcr, kind = 1u;
-    __asm__ volatile ("mrs %0, cpsr" : "=r"(cpsr));
-    if ((cpsr & 31u) != 0x13u && (cpsr & 31u) != 0x1Fu)
-        return 0u;
-    __asm__ volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
-    __asm__ volatile ("mrc p15, 0, %0, c2, c0, 2" : "=r"(ttbcr));
-    if (!(sctlr & 1u) || (ttbcr & 0x80000000u))
-        return 0u;
-    u32 va = begin & ~0xFFFu;
-    while (va < end) {
-        u32 par = translate(va);
-        if (va == (begin & ~0xFFFu))
-            *first = par;
-        u32 pa = (par & 2u) ? (par & 0xFF000000u) | (va & 0x00FFF000u) : par & 0xFFFFF000u;
-        if ((par & 1u) || pa != va)
-            return 0x100u;
-        u32 inner = (par >> 4) & 7u, outer = (par >> 2) & 3u;
-        if (inner == 1u || inner == 3u)
-            return 0x200u;
-        if (inner || outer)
-            kind = 2u;
-        if (par & 2u)
-            va = (va & 0xFF000000u) + 0x01000000u;
-        else
-            va += 0x1000u;
-    }
-    return kind;
-}
+#include "../photo_plane.h"
 
 static void soft_plan(u32 W, u32 *lb, u32 *passes, u32 *s, u32 *n)
 {
@@ -255,17 +214,20 @@ static void soft_rowv(const u16 *g, u32 gw, u32 gh, u32 lb, u32 y, u16 *rv)
 
 static inline __attribute__((always_inline)) void soft_run(u8 *p, u32 cnt, s32 acc, s32 dacc, u32 mode, s32 k)
 {
+    /* G is a rounded interpolation of Q4 luma in [0, 4080]. White
+       mist is a convex blend, and for black mist k*G < 2^20, so neither
+       expression can leave [0, 255]. Preserve the two rounding rules. */
     if (mode == 1u) {
+        s32 keep = 4096 - 16 * k;
         for (u32 t = 0u; t < cnt; ++t, acc += dacc) {
-            s32 y = p[t], G = acc >> 8;
-            y += (k * (G - 16 * y) + 2048) >> 12;
-            p[t] = (u8)(y < 0 ? 0 : y > 255 ? 255 : y);
+            s32 G = acc >> 8;
+            p[t] = (u8)((keep * p[t] + k * G + 2048) >> 12);
         }
     } else {
+        if (!dacc && acc < 256) return;  /* No highlights in this run. */
         for (u32 t = 0u; t < cnt; ++t, acc += dacc) {
             s32 y = p[t], G = acc >> 8;
-            y += (k * G * (255 - y)) >> 20;
-            p[t] = (u8)(y > 255 ? 255 : y);
+            p[t] = (u8)(y + ((k * G * (255 - y)) >> 20));
         }
     }
 }
@@ -415,7 +377,7 @@ __attribute__((section(".text.entry"))) u32 soft_focus(const struct call *c)
         }
         if ((format == 1u || format == 2u) && width >= 16u && rows >= 8u &&
             width <= SOFT_W_MAX && rows <= 8192u && pitch >= width && yb &&
-            !((yb | pitch | width) & 3u) && end > yb && !(cb > yb && end > cb)) {
+            !((yb | pitch | width) & 3u) && end > yb && separate_planes(d, format, rows, width, yb, end, cb)) {
             u32 pages = check_pages(yb, end, &par);
             if (!pages) {
                 result = R_MODE;
