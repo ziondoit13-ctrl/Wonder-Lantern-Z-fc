@@ -488,7 +488,6 @@ def _apply_dense_table(y_plane, uv_plane, width, height, y_stride, uv_stride, fm
     """Fast path for byte planes and a flat, buffer-backed 32-bit table."""
     try:
         raw = memoryview(table)
-        y_buf, uv_buf = memoryview(y_plane), memoryview(uv_plane)
     except TypeError:
         return False
     import numpy as np
@@ -504,8 +503,10 @@ def _apply_dense_table(y_plane, uv_plane, width, height, y_stride, uv_stride, fm
         raise ValueError('YF4 table must contain 2^24 uint32 entries')
     if lut.dtype.kind == 'i':
         lut = lut.view(lut.dtype.str.replace('i', 'u'))
-    if not y_buf.c_contiguous or not uv_buf.c_contiguous:
-        raise ValueError('Buffer-backed YF4 lookup requires contiguous byte planes')
+    # Plain lists are supported by the scalar reference. Convert them for
+    # dense lookups too, so raw byte tables are always read as 32-bit words.
+    y_buf = bytearray(y_plane) if isinstance(y_plane, list) else y_plane
+    uv_buf = bytearray(uv_plane) if isinstance(uv_plane, list) else uv_plane
 
     # The second axis is one luma row for NV16 and two for NV12. Limit
     # temporaries to a strip so full-resolution frames fit on modest hosts.
@@ -514,6 +515,8 @@ def _apply_dense_table(y_plane, uv_plane, width, height, y_stride, uv_stride, fm
                    strides=(fmt * y_stride, y_stride, 2, 1))
     uv = np.ndarray((rows, width // 2, 2), dtype=np.uint8, buffer=uv_buf,
                     strides=(uv_stride, 2, 1))
+    if np.shares_memory(lut, y) or np.shares_memory(lut, uv):
+        raise ValueError('YF4 table must not overlap the output planes')
     for row in range(0, rows, 32):
         block = y[row:row + 32]
         pairs = uv[row:row + 32]
@@ -530,6 +533,10 @@ def _apply_dense_table(y_plane, uv_plane, width, height, y_stride, uv_stride, fm
         average = (total + fmt * 0x10001) >> fmt
         pairs[..., vu] = average & 255
         pairs[..., 1 - vu] = (average >> 16) & 255
+    if y_buf is not y_plane:
+        y_plane[:] = y_buf
+    if uv_buf is not uv_plane:
+        uv_plane[:] = uv_buf
     return True
 
 
@@ -540,29 +547,12 @@ def apply_yf4_plane(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, 
     indexed by (Cr << 16) | (Cb << 8) | Y, returning outY | (outCb << 8) | (outCr << 16).
     Mutates `y_plane` and `uv_plane` (bytearrays) in place.
     """
-    if fmt not in (1, 2):
-        raise ValueError(f'Unsupported format: {fmt}')
-    if width & 1:
-        raise ValueError('Width must be even')
-    if fmt == 2 and (height & 1):
-        raise ValueError('NV12 height must be even')
+    from .planes import writable_planes
 
     if vu not in (0, 1):
         raise ValueError('vu must be 0 or 1')
-    if width <= 0 or height <= 0 or min(y_stride, uv_stride) < width:
-        raise ValueError('Invalid plane dimensions or strides')
-    for plane in (y_plane, uv_plane):
-        try:
-            buf = memoryview(plane)
-        except TypeError:
-            if not hasattr(plane, '__setitem__'):
-                raise ValueError('Planes must be writable') from None
-        else:
-            if buf.readonly or buf.format != 'B' or buf.ndim != 1:
-                raise ValueError('Planes must be writable flat unsigned byte buffers')
-    if (len(y_plane) < (height - 1) * y_stride + width
-            or len(uv_plane) < (height // fmt - 1) * uv_stride + width):
-        raise ValueError('Truncated Y or UV plane')
+    if not writable_planes(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt):
+        raise ValueError('Expected non-overlapping writable NV16 or NV12 planes with sufficient stride and data')
     if not callable(table) and _apply_dense_table(
             y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, table, vu):
         return

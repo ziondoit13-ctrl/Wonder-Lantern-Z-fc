@@ -17,6 +17,7 @@ See tests/test_date_stamp.py for the Unicorn comparison.
 import struct
 
 from .lut import rgb_to_ycbcr_int
+from .planes import writable_planes
 
 # Saved in WL-STAMP.CFG: new formats only ever append, so old records keep their meaning.
 MODE_OFF, MODE_DATE, MODE_DATE_TIME, MODE_MDY, MODE_DMY, MODE_DAY_TIME = range(6)
@@ -217,10 +218,7 @@ def stamp_frame(y_plane, c_plane, width, height, stride_y, stride_c, image_forma
     """
     if mode not in FORMATS or image_format not in (1, 2) or not 0 <= style <= STYLE_MAX:
         return False
-    if width <= 0 or height <= 0 or width % 2 or height % image_format or not valid_date(date):
-        return False
-    if (stride_y < width or stride_c < width or len(y_plane) < (height - 1) * stride_y + width
-            or len(c_plane) < (height // image_format - 1) * stride_c + width):
+    if not valid_date(date) or not writable_planes(y_plane, c_plane, width, height, stride_y, stride_c, image_format):
         return False
     color, glow = style % GLOW_FLAG, bool(style & GLOW_FLAG)
     orientation = orientation if orientation in (ORIENT_CCW, ORIENT_CW) else ORIENT_LANDSCAPE

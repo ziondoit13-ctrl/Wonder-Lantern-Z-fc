@@ -62,7 +62,7 @@ class SlotIO(unittest.TestCase):
         self.assertEqual(fd, 7)
         self.seeks.append((offset, whence))
         self.pos = offset + (arm.YF4_FILE_BYTES if whence == 2 else 0)
-        if self.fault == 'size':
+        if self.fault == 'size' or (self.fault == 'offset' and offset):
             self.pos -= 1
         self.t.put(out, self.pos)
         return -1 if self.fault == ('end' if whence else 'rewind') else 0
@@ -115,6 +115,17 @@ class SlotIO(unittest.TestCase):
                         row = bytes([cb << shift, cr << shift, 0xFF, 0]) * 256
                         self.assertEqual(self.t.uc.mem_read(addr, 1024), row)
                 self.assertEqual(self.t.word(MIPU + 4), 0xABCD)
+
+    def test_successful_seek_to_wrong_reduced_plane_fails_before_copy(self):
+        self.fault = 'offset'
+        self.t.put(STATE + arm.ST_SHIFT, 1)
+        self.t.put(STATE + arm.ST_LOADED_SLOT, 0, BUFFER, WRAPPER, 2)
+        self.t.put(MIPU, arm.MIPU_MAGIC, 0xFF)
+        self.assertEqual(self.t.run(STATE, 1, entry=LOAD), arm.R_FS_READ)
+        self.assertEqual(self.reads, [512])
+        self.assertEqual(self.closed, [7])
+        self.assertEqual(self.freed, [(WRAPPER, 2)])
+        self.assertEqual(self.t.word(MIPU + 4), 0xFF)
 
     def test_io_errors_release_pool_without_publishing(self):
         for fault, code in (('open', arm.R_FS_OPEN), ('size', arm.R_FS_SIZE), ('end', arm.R_FS_READ),

@@ -88,6 +88,27 @@ class HostLookup(unittest.TestCase):
                 for table in (self.payload, words, memoryview(words), words.view('<i4')):
                     self.assertEqual(run(table), expected)
 
+    def test_adjacent_or_overlapping_views_and_lists(self):
+        from zfc_extensions.host.date_stamp import stamp_frame
+        orig = bytes(range(32))
+        for table in (self.payload, lambda i: int(np.frombuffer(self.payload, '<u4')[i])):
+            buf = bytearray(orig)
+            for at in (0, 4, 15):
+                with self.assertRaises(ValueError):
+                    p.apply_yf4_plane(memoryview(buf)[:16], memoryview(buf)[at:], 4, 4, 4, 4, 1, table)
+            self.assertEqual(buf, orig)
+            p.apply_yf4_plane(memoryview(buf)[:16], memoryview(buf)[16:], 4, 4, 4, 4, 1, table)
+            y, uv = list(orig[:16]), list(orig[16:])
+            p.apply_yf4_plane(y, uv, 4, 4, 4, 4, 1, table)
+            self.assertEqual(bytes(y + uv), buf)
+        raw = bytearray(p.YF4_PAYLOAD_BYTES)
+        with self.assertRaisesRegex(ValueError, 'table'):
+            p.apply_yf4_plane(memoryview(raw)[:16], bytearray(16), 4, 4, 4, 4, 1, raw)
+        for bad in (bytes(384 * 224), memoryview(raw)[8:]):
+            self.assertFalse(stamp_frame(memoryview(raw)[:384 * 224], bad, 384, 224, 384, 384,
+                                         1, (2024, 2, 29, 23, 59), 1))
+        self.assertFalse(any(raw[:384 * 224]))
+
     def test_invalid_inputs_never_partially_mutate_planes(self):
         y, uv = bytearray(range(16)), bytearray(range(16))
         for params in ((3, 4, 4, 4, 1, self.payload), (4, 3, 4, 4, 2, self.payload),
