@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))
 
 from zfc_extensions import build as build_mod, card
+from zfc_extensions.patch import write_new_files
 from zfc_extensions.platform import profile as camera_profile, zfc_181
 
 
@@ -23,6 +24,16 @@ def main():
     ap.add_argument('--menu-tab', action='store_true', help='Expose Extensions as an 8th tab in the main menu tab bar')
     ap.add_argument('--universal', action='store_true', help='Set resident_id=0 (universal v2.5+ card patch)')
     args = ap.parse_args()
+    if not args.card and (args.patch_only or args.universal or args.no_banner):
+        ap.error('--patch-only, --universal and --no-banner require --card')
+    if not args.card:
+        out_path = Path(args.output)
+        report_path = out_path.with_suffix('.json')
+        if out_path.suffix.lower() == '.json':
+            ap.error('direct image and JSON report must have different paths')
+        for path in (out_path, report_path):
+            if path.exists():
+                ap.error(f'Refusing to overwrite existing {path}')
 
     eg = zfc_181.load_source(args.source)
     prof = camera_profile.get()
@@ -45,16 +56,14 @@ def main():
         for chk in checks:
             print(f'Restore check     : {chk.describe()}')
     else:
-        out_path = Path(args.output)
-        if out_path.exists():
-            raise SystemExit(f'Refusing to overwrite existing {out_path}')
         image, report = build_mod.build(eg, args.presets, card=False, menu_tab=args.menu_tab)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(image)
-        out_path.with_suffix('.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+        write_new_files(((report_path, json.dumps(report, indent=2).encode()), (out_path, image)))
         print(f'Built direct EG   : {out_path} ({len(image):,} B, sha256={report["sha256"][:16]}...)')
         print(f'Enabled features  : {", ".join(report["enabled_features"])}')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc

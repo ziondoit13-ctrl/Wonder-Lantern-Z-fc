@@ -87,3 +87,18 @@ def apply_patch(source, edits, append, *, expected_sha256, base, capacity, zero_
             for offset, size, name in ordered_zeros
         ]
     return bytes(output), report
+
+
+def write_new_files(files):
+    """Create a build's artifacts exclusively and undo partial writes on failure."""
+    created = []
+    try:
+        for path, content in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('xb') as output:
+                created.append(path)
+                output.write(content)
+    except BaseException:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise

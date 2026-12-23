@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .features.card import firmware_banner, loader as card_loader
 from .plan import Plan
+from .patch import write_new_files
 from .platform import profile as camera_profile
 from .platform.zfc_181 import BASE, SCATTER
 
@@ -106,13 +107,19 @@ def _is_movt(h1):
 def find_relocs(a, b, delta, where='tail'):
     if len(a) != len(b):
         raise ValueError(f'{where}: size differs between links')
-    relocs, i = [], 0
-    while i < len(a):
-        if a[i] == b[i]:
-            i += 1
-            continue
+    if a == b:
+        return []
+    # A large linked tail is mostly identical. Scan its difference mask in C
+    # and keep the same instruction-aware checks at every changed halfword.
+    if len(a) >= 4096:
+        import numpy as np
+        diff = (np.frombuffer(a, dtype=np.uint8) != np.frombuffer(b, dtype=np.uint8)).tobytes()
+    else:
+        diff = bytes(x != y for x, y in zip(a, b))
+    relocs, end = [], 0
+    while (i := diff.find(b'\x01', end)) >= 0:
         for k in (i & ~1, (i & ~1) - 2):
-            if k < 0 or k + 4 > len(a) or a[k:i] != b[k:i]:
+            if k < end or k + 4 > len(a) or a[k:i] != b[k:i]:
                 continue
             if relocate(a[k:k + 4], [(0, ABS32)], delta) == b[k:k + 4]:
                 relocs.append((k, ABS32))
@@ -123,7 +130,7 @@ def find_relocs(a, b, delta, where='tail'):
                 break
         else:
             raise ValueError(f'{where}+{i:#x}: address dependence is neither ABS32 nor MOVT')
-        i = k + 4
+        end = k + 4
     return relocs
 
 
@@ -208,13 +215,18 @@ def _check_overlaps(edits):
 
 
 def link_plans(first, second, third, resident, universal=False, name='tail'):
+    for attr in ('edits', 'ram_edits', 'init_functions'):
+        if len({len(getattr(plan, attr)) for plan in (first, second, third)}) != 1:
+            raise ValueError(f'{attr} count differs between links')
     delta = CHECK_BASES[0] - LINK_BASE
     moved = CHECK_BASES[1] - LINK_BASE
     tail_relocs = find_relocs(first.tail, second.tail, delta, name)
     edits = []
-    for edit, other in zip(first.edits, second.edits):
-        if (other.offset, other.expected, other.name) != (edit.offset, edit.expected, edit.name):
+    for edit, other, check in zip(first.edits, second.edits, third.edits):
+        if any((e.offset, e.expected, e.name) != (edit.offset, edit.expected, edit.name) for e in (other, check)):
             raise ValueError('Edits differ between links')
+        if not edit.expected or len(edit.expected) != len(edit.replacement):
+            raise ValueError(f'{edit.name}: invalid edit size')
         relocs = find_relocs(edit.replacement, other.replacement, delta, edit.name)
         start, expected = edit.offset, edit.expected
         if resident.image[start:start + len(expected)] != expected:
@@ -224,10 +236,11 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
             expected = resident.image[start:start + len(expected)]
         edits.append(CardEdit(runtime_address(edit.offset, len(expected)), expected,
                               edit.replacement, relocs, edit.name))
-    if len(first.edits) != len(second.edits) or len(first.ram_edits) != len(second.ram_edits):
-        raise ValueError('Edits differ between links')
-    for (address, expected, replacement, what), other in zip(first.ram_edits, second.ram_edits):
-        if other[:2] != (address, expected) or other[3] != what:
+    for item, other, check in zip(first.ram_edits, second.ram_edits, third.ram_edits):
+        address, expected, replacement, what = item
+        if not expected or len(expected) != len(replacement):
+            raise ValueError(f'{what}: invalid RAM edit size')
+        if any(e[:2] != (address, expected) or e[3] != what for e in (other, check)):
             raise ValueError('RAM edits differ between links')
         edits.append(CardEdit(address, expected, replacement,
                               find_relocs(replacement, other[2], delta, what), what))
@@ -239,7 +252,9 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
         if offset % 2 or not 0 <= offset < len(first.tail):
             raise ValueError('Load-time function outside the tail')
         init.append(offset)
-    if relocate(first.tail, tail_relocs, moved) != bytes(third.tail):
+    if relocate(first.tail, tail_relocs, delta) != second.tail:
+        raise ValueError('Tail relocations do not reproduce the second link')
+    if relocate(first.tail, tail_relocs, moved) != third.tail:
         raise ValueError('Tail relocations do not reproduce the third link')
     third_edits = [e.replacement for e in third.edits] + [r[2] for r in third.ram_edits]
     for edit, other in zip(edits, third_edits):
@@ -268,7 +283,31 @@ def _section(kind, payload, flags=REQUIRED):
     return SECTION.pack(kind, flags, len(payload)) + payload
 
 
+def _validate_relocs(relocs, limit):
+    end = 0
+    for offset, kind in sorted(relocs):
+        if kind not in (ABS32, MOVT) or offset % 2 or offset < end or offset + 4 > limit:
+            raise ValueError('Bad or overlapping relocation')
+        end = offset + 4
+
+
+def _validate_patch(patch):
+    if patch.link_base % ALIGN:
+        raise ValueError('Link base must be 64 KiB aligned')
+    if any(o % 2 or not 0 <= o < len(patch.tail) for o in patch.init):
+        raise ValueError('Bad load-time function offset')
+    _validate_relocs(patch.relocs, len(patch.tail))
+    _check_overlaps(patch.edits)
+    for edit in patch.edits:
+        size = len(edit.expected)
+        if not 0 < size <= 0xffff or size != len(edit.replacement):
+            raise ValueError('Edit data must be nonempty, equal in length and fit the card format')
+        target_address(edit.address, size)
+        _validate_relocs(edit.relocs, size)
+
+
 def pack(patch):
+    _validate_patch(patch)
     if len(patch.tail) % 4:
         raise ValueError('Tail must be word aligned')
     edits = bytearray(struct.pack('<I', len(patch.edits)))
@@ -281,33 +320,41 @@ def pack(patch):
     if patch.init:
         body += _section(INIT, _words(patch.init))
     for kind, flags, payload in patch.extra:
+        if kind in card_loader.SECTIONS:
+            raise ValueError(f'Duplicate section {kind}')
         body += _section(kind, payload, flags)
+    if len(body) > card_loader.MAX_BODY:
+        raise ValueError('Card patch exceeds loader capacity')
     return HEADER.pack(MAGIC, FORMAT, patch.resident_id, patch.link_base, len(body), binascii.crc32(body)) + body
 
 
-def _relocs(data, offset, count, limit):
+def _relocs(data, offset, count):
+    if offset + count * 4 > len(data):
+        raise ValueError('Truncated relocation records')
     relocs = []
     for i in range(count):
         word, = struct.unpack_from('<I', data, offset + 4 * i)
         reloc = (word & 0x0FFFFFFF, word >> 28)
-        if reloc[1] not in (ABS32, MOVT) or reloc[0] % 2 or reloc[0] + 4 > limit:
-            raise ValueError('Bad relocation')
         relocs.append(reloc)
     return relocs, offset + 4 * count
 
 
 def _edits(payload):
+    if len(payload) < 4:
+        raise ValueError('Truncated edit count')
     count, = struct.unpack_from('<I', payload, 0)
     at, edits = 4, []
     for _ in range(count):
+        if at + 8 > len(payload):
+            raise ValueError('Truncated edit record')
         address, length, nrel = struct.unpack_from('<IHH', payload, at)
         at += 8
         expected = payload[at:at + length]
         replacement = payload[at + length:at + 2 * length]
         at += 2 * length + (-2 * length) % 4
-        relocs, at = _relocs(payload, at, nrel, length)
         if not length or len(replacement) != length or at > len(payload):
             raise ValueError('Bad edit record')
+        relocs, at = _relocs(payload, at, nrel)
         edits.append(CardEdit(address, bytes(expected), bytes(replacement), relocs))
     if at != len(payload):
         raise ValueError('Trailing edit data')
@@ -320,10 +367,12 @@ def parse(blob, known=card_loader.SECTIONS):
     magic, fmt, ident, link, size, crc = HEADER.unpack_from(blob)
     if magic != MAGIC or fmt != FORMAT:
         raise ValueError('Not a card patch of this format')
+    if size > card_loader.MAX_BODY:
+        raise ValueError('Card patch exceeds loader capacity')
     body = blob[HEADER.size:]
     if len(body) != size or binascii.crc32(body) != crc:
         raise ValueError('Card patch damaged')
-    at, sections = 0, []
+    at, sections, seen = 0, [], set()
     while at < len(body):
         if at + SECTION.size > len(body):
             raise ValueError('Truncated section')
@@ -331,6 +380,10 @@ def parse(blob, known=card_loader.SECTIONS):
         payload = body[at + SECTION.size:at + SECTION.size + length]
         if length % 4 or len(payload) != length:
             raise ValueError('Bad section length')
+        if kind in card_loader.SECTIONS:
+            if kind in seen:
+                raise ValueError(f'Duplicate section {kind}')
+            seen.add(kind)
         sections.append((kind, flags, payload))
         at += SECTION.size + length
     if not sections or sections[0][0] != TAIL:
@@ -338,17 +391,16 @@ def parse(blob, known=card_loader.SECTIONS):
     patch = CardPatch(ident, bytes(sections[0][2]), [], link_base=link)
     for kind, flags, payload in sections[1:]:
         if kind == RELOCS and kind in known:
-            patch.relocs, _ = _relocs(payload, 0, len(payload) // 4, len(patch.tail))
+            patch.relocs, _ = _relocs(payload, 0, len(payload) // 4)
         elif kind == EDITS and kind in known:
             patch.edits = _edits(payload)
         elif kind == INIT and kind in known:
             patch.init = list(struct.unpack(f'<{len(payload) // 4}I', payload))
-            if any(o % 2 or o >= len(patch.tail) for o in patch.init):
-                raise ValueError('Bad load-time function offset')
         elif kind == TAIL or flags & REQUIRED:
             raise ValueError(f'Section {kind} needs a newer resident loader')
         else:
             patch.extra.append((kind, flags, bytes(payload)))
+    _validate_patch(patch)
     return patch
 
 
@@ -361,7 +413,7 @@ def target_address(address, size):
 
 
 def load(blob, resident_id, tail_base, read_mem, write_mem):
-    """Reference loader: mirrors the exact checks of the camera-side ARM Thumb loader."""
+    """Reference loader with additional host-side layout checks before any write."""
     patch = parse(blob)
     if patch.resident_id not in (0, resident_id):
         raise ValueError('Wrong resident firmware id')
@@ -402,19 +454,20 @@ def write_kit(source, preset, output_dir, *, patch_only=False, ready_banner=True
     from . import restore_check
     prof = camera_profile.get()
     out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
     res_bin = out / prof.resident_name
     res_json = out / (Path(prof.resident_name).stem + '.json')
     patch_dir = out / prof.card_dir
     patch_file = patch_dir / 'WL.PATCH'
     patch_json = patch_dir / 'WL.PATCH.json'
-    if patch_file.exists():
-        raise FileExistsError(f'Refusing to overwrite existing {patch_file}')
-    if patch_only and res_bin.exists() and res_json.exists():
+    for path in (patch_file, patch_json) + (() if patch_only else (res_bin, res_json)):
+        if path.exists():
+            raise FileExistsError(f'Refusing to overwrite existing {path}')
+    if patch_only:
+        for path in (res_bin, res_json):
+            if not path.is_file():
+                raise FileNotFoundError(f'--patch-only requires an existing resident image and report, missing {path}')
         resident = load_resident(res_bin, res_json)
     else:
-        if not patch_only and res_bin.exists():
-            raise FileExistsError(f'Refusing to overwrite existing {res_bin}')
         resident = build_resident(source, with_banner=with_banner)
     patch, report = build_card(source, preset, resident, ready_banner=ready_banner, universal=universal,
                                menu_tab=menu_tab)
@@ -424,13 +477,12 @@ def write_kit(source, preset, output_dir, *, patch_only=False, ready_banner=True
     bad = [r for r in checks if not r.ok]
     if bad:
         raise ValueError('Reverse-restore check failed: ' + '; '.join(p for r in bad for p in r.problems))
-    if not patch_only:
-        res_bin.write_bytes(resident.image)
-        res_json.write_text(json.dumps(resident.report, indent=2), encoding='utf-8')
-    patch_dir.mkdir(parents=True, exist_ok=True)
-    patch_file.write_bytes(blob)
     report['patch_sha256'] = hashlib.sha256(blob).hexdigest()
     report['patch_bytes'] = len(blob)
     report['restore_check'] = [r.describe() for r in checks]
-    patch_json.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    files = []
+    if not patch_only:
+        files.extend(((res_json, json.dumps(resident.report, indent=2).encode()), (res_bin, resident.image)))
+    files.extend(((patch_json, json.dumps(report, indent=2).encode()), (patch_file, blob)))
+    write_new_files(files)
     return resident, patch, report, checks
