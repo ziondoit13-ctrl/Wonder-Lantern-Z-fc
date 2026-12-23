@@ -64,12 +64,11 @@ def assembly(job, cache_clean, sleep):
         mov r2,r8; cmp r6,#2; it eq; lsreq r2,r2,#1;
         ldr r0,[r4,#4]; ldr r1,[r4,#20]; mla r0,r1,r2,r0; str r0,[r3,#4];
         ldr r0,[r4,#12]; subs r0,r0,r8; str r0,[r3,#12];
-        ldr r0,[r3,#28]; orr r0,r0,#2; str r0,[r3,#28];
         ldr r10,[r7]; bic r10,r10,#3; adds r10,#5;
         dmb sy; str r10,[r7]; dmb sy;
         ldr r0,[r9]; mov r1,r10; {n(START, thumb=False)}
         cmp r0,#0; blt start_failed;
-        str r8,[r4,#12]; ldr r0,[r4,#28]; orr r0,r0,#2; str r0,[r4,#28];
+        str r8,[r4,#12];
         mov r0,r4; blx r5;
     join:
         ldrex r0,[r7]; cmp r0,r10; bne join_peer;

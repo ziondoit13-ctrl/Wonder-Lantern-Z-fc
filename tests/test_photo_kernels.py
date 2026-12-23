@@ -21,8 +21,9 @@ Y, UV, TABLE = 0x30000000, 0x30010000, 0x40000000
 def build_core(card=True):
     # Only the entry table, format/size selector, serial dispatch and pixel
     # kernels execute. External functions and menu data must never be touched.
-    return arm.build_core(CODE, *(0x21000000 + i * 1024 for i in range(14)),
+    return arm.build_core(CODE, *(0x21000000 + i * 1024 for i in range(11)),
                           card, 0x21012000, ram_offset=None if card else 12000,
+                          popup_state=0x21020000 if card else 0, popup_desc=0x21021000 if card else 0,
                           smp_job=0x21040000 if card else 0, log_append=0x21050000 if card else 0)
 
 

@@ -189,7 +189,7 @@ class CaptureHook(unittest.TestCase):
     def setUpClass(cls):
         cls.code = assemble(
             arm._hook_asm(GET, 0, parallel=True) +
-            'plut_draw_popup:bx lr;plut_check_pages:movs r0,#1;bx lr;'
+            'plut_capture_event:bx lr;plut_check_pages:movs r0,#1;bx lr;'
             'plut_release_pool:bx lr;plut_cache_range:bx lr;plut_ensure_loaded:movs r0,#1;bx lr;'
             'lut_select_kernel:push {r4,lr};' + invoke(cls.RUN) + 'pop {r4,pc};', CODE, 2048)
 

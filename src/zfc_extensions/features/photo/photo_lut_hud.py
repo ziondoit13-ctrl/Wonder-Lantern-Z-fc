@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: LicenseRef-Wonder-Lantern-Community
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
 # See licenses/Wonder-Lantern.txt and THIRD_PARTY_NOTICES.md.
-"""Build-time 8x16 1-bit ASCII bitmap font for the Photo LUT live-view HUD toast.
+"""Native 12x24 ASCII bitmap font for the Photo LUT OpenVG HUD and picker.
 
-Rasterizes printable ASCII 0x20..0x7E from the camera's own UI font (HANS_FONT via
-photo/font_raster.py) into 95 x 16 = 1520 bytes (bit 7 = leftmost pixel).
-The HUD renders directly onto DISP1 overlay VRAM (avoiding any conflict with the
-0x103BC4D0 draw hook used by focus-lock / ready-banner / battery-percent).
+The 95 printable ASCII characters use two bytes per row. The graphics callback
+submits a 256-byte-aligned RGBA image through the same hook as the ready badge.
 """
 from . import font_raster as art
 from ...platform.fonts import HANS_FONT

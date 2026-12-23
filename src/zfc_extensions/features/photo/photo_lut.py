@@ -69,6 +69,7 @@ PICTURE_CONTROL_KEY = 0x0516
 BOOT_BYTES = 512
 
 # OpenVG live-view overlay constants (identical to ready_banner.py — zero flicker!).
+VG_MEMCPY = 0x10198A48       # ARM
 VG_IMAGE = 0x1046EBD0
 VG_RECT = 0x1046E370
 VG_GETI, VG_SETI = 0x10509914, 0x1050989E
@@ -188,7 +189,7 @@ ENTRY_TICK = 32
 ENTRY_OPEN = 36
 ENTRY_PICKER = 40
 ENTRY_PICKER_ON = 44   # plut_picker_on() -> 1 while the i-menu LUT picker is up
-ENTRY_POPUP_TICK = 48  # plut_popup_tick(): erase the capture dialog after the shot's LUT work
+ENTRY_POPUP_TICK = 48  # graphics callback only, never the capture or MIPU task
 ENTRY_APPLY = 52       # experimental card-only kernel selector and SMP dispatch
 # The i-menu photo grid (imenu_page2): the picker is drawn only while it shows.
 IMENU_VIEW, IMENU_SUBSTATE, IMENU_NAV_STATE = 3, 0xC182CCE4 + 1, 0xC1831560
@@ -212,27 +213,13 @@ MIPU_LV_RETURN_SITES = (
     0x100C9CAE + 5,  # MIPU1 LiveView/Video per-frame refresh
 )
 
-# Stock Z30 DISP1 LCD overlay registers (hardware-verified in z30-hardware-map.md)
-LCD_OVERLAY_EN = 0x20146110
-LCD_COLOR_ADDR = 0x20146440
-LCD_ALPHA_ADDR = 0x201464C0
-LCD_COLOR_STRIDE = 0x20146500
-LCD_ALPHA_STRIDE = 0x20146540
-LCD_VRAM_LO = 0xCD900000
-# Centered 1:1 native Nikon-style modal dialog: 384x88 at (168, 196) in landscape,
-# rotated 90/270 deg to 88x384 at (316, 48) in portrait UI mode.
-POP_X, POP_Y, POP_W, POP_H = popup_art.POS_X, popup_art.POS_Y, popup_art.WIDTH, popup_art.HEIGHT
-POP_P_X, POP_P_Y, POP_P_W, POP_P_H = 316, 48, POP_H, POP_W
-PORTRAIT_ORIENTATION = 0x10218AD6
-# plut_draw_popup modes; the popup stays up until POPUP_HOLD_MS after the last LUT work of a shot.
-POP_PAINT, POP_CLEAR, POP_DONE = 0, 1, 2
+# Capture progress is submitted through the card's OpenVG draw callback.
+POP_START, POP_DONE = 0, 2
 POPUP_HOLD_MS = 180
 POPUP_MIN_REPAINT_MS = 125
 POPUP_WORK_TIMEOUT_MS = 12000
-POPUP_REPAINT_ROWS = 256
-# +0 shown, +4 last work, +8 shape, +12 busy; +16 orientation,
-# +20 last repaint, +24 color bank, +28 alpha bank.
-POPUP_STATE_BYTES = 32
+POPUP_STATE_BYTES = 16  # capture request, retired request, shown, last draw time
+
 
 # Flash builds (v105): the buffers the code writes live in RAM, in the extension menu block
 # (photo_lut_ui reserves RAM_BYTES at ram_offset). The EG range, the tail included, is
@@ -251,7 +238,7 @@ def _round(value, step):
 def ram_layout():
     """Offsets (64-aligned) of the writable buffers inside the RAM area, and its size."""
     from .photo_lut_hud import PICKER_PIXEL_BYTES
-    parts = (('banks', 8), ('popup_state', POPUP_STATE_BYTES), ('mipu_buf', MIPU_TOTAL_BYTES),
+    parts = (('mipu_buf', MIPU_TOTAL_BYTES),
              ('cache', CACHE_BYTES), ('hdr_buf', YF4_HEADER_BYTES), ('hud_state', HUD_STATE_BYTES),
              ('stock_snap', SNAP_INSTANCES * STOCK_SNAP_BYTES), ('hud_pixels', PICKER_PIXEL_BYTES + 256))
     layout, offset = {}, 0
@@ -297,150 +284,93 @@ def ramify(src, ram_offset):
     return out
 
 
-def _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=0, portrait_offset=None):
-    """plut_draw_popup(r0=mode): centered 384x88 stock-style Nikon modal dialog.
+def _popup_asm(popup_state, popup_desc):
+    """Publish capture progress in RAM. Only the graphics callback may render it.
 
-    Modes: POP_PAINT draws it (and marks it shown), POP_CLEAR erases it now, POP_DONE only
-    stamps the time. The LUT work of one shot (table load, main image, full-size preview)
-    paints and stamps; plut_popup_tick erases once nothing stamped for POPUP_HOLD_MS, so the
-    dialog stays up through the whole shot instead of flashing off between images.
-
-    When Portrait UI is enabled and the camera is held upright (ori 1 = 270 deg or ori 2 = 90 deg),
-    blits the sprite rotated on the fly into the centered 88x384 physical box (316, 48) and records
-    shape=2 in popup_state+8 so pop_clear_alpha erases the exact painted box even if rotated mid-shot.
+    The capture task owns the request word. Zero means idle, otherwise it holds
+    (start_ms << 1) | 1. The graphics task records which request it has retired
+    so a late return to the LCD cannot resurrect a cancelled shot. A running
+    shot may span both display modes. No task keeps any display bank address.
     """
-    if portrait_offset is not None and get:
-        ori_check = (
-            f'{n(get)}cmp r0,#0;beq pop_ori_land;'
-            f'{c("r1", portrait_offset)}ldr r1,[r0,r1];cmp r1,#1;bne pop_ori_land;'
-            f'{n(PORTRAIT_ORIENTATION)}cmp r0,#1;beq pop_ori_ok;cmp r0,#2;beq pop_ori_ok;'
-            'pop_ori_land:movs r0,#0;pop_ori_ok:mov r5,r0;'
-        )
-    else:
-        ori_check = 'movs r5,#0;'
-    return (
-        'plut_draw_popup:push {r4-r11,lr};sub sp,#28;'
-        'mov r4,r0;'
-        f'cmp r4,#{POP_DONE};bne pop_go;'
-        f'{c("r0", popup_state)}{c("r1", MS_CLOCK)}ldr r1,[r1];str r1,[r0,#4];movs r1,#0;str r1,[r0,#12];b pop_out;'
-        'pop_go:'
-        f'{c("r0", VG_UI_PHASE)}ldrb r0,[r0];cmp r0,#1;beq pop_ph_ok;cmp r0,#2;bne pop_out;'
-        'pop_ph_ok:'
-        f'{c("r0", LCD_OVERLAY_EN)}ldr r1,[r0];tst r1,#1;beq pop_out;'
-        f'{c("r0", LCD_COLOR_STRIDE)}ldr r1,[r0];cmp r1,#0x5a0;bne pop_out;'
-        f'{c("r0", LCD_ALPHA_STRIDE)}ldr r1,[r0];cmp r1,#0x2d0;bne pop_out;'
-        f'{c("r0", LCD_COLOR_ADDR)}ldr r6,[r0];{c("r2", LCD_VRAM_LO)}cmp r6,r2;blo pop_out;'
-        f'{c("r0", LCD_ALPHA_ADDR)}ldr r7,[r0];cmp r7,r2;blo pop_out;'
-        'cmp r4,#0;beq pop_paint;'
+    if not popup_state or not popup_desc:
+        return 'plut_capture_event:bx lr;plut_popup_tick:bx lr;'
 
-        # Clear mode: clear live alpha bank + any recorded ping-pong banks in banks_addr.
-        'mov r0,r7;bl pop_clear_alpha;'
-        f'{c("r4", banks_addr)}'
-        'ldr r0,[r4,#0];cmp r0,#0;beq pop_clr_b1;cmp r0,r7;beq pop_clr_b1;'
-        'bl pop_clear_alpha;'
-        'pop_clr_b1:ldr r0,[r4,#4];cmp r0,#0;beq pop_clr_done;cmp r0,r7;beq pop_clr_done;'
-        'ldr r1,[r4,#0];cmp r0,r1;beq pop_clr_done;'
-        'bl pop_clear_alpha;'
-        'pop_clr_done:movs r0,#0;str r0,[r4,#0];str r0,[r4,#4];'
-        f'{c("r1", popup_state)}str r0,[r1,#8];str r0,[r1,#12];dsb sy;b pop_out;'
+    from ..aspect.mask import PHOTO_BACKEND, SNAPSHOT, VIDEO_MODE_A
+    return f'''
+        @ JPEG task. No display calls or hardware registers, even when the LCD was active.
+        plut_capture_event:
+            {c("r1", popup_state)}
+            cmp r0,#{POP_START}; bne pop_stop;
+            push {{r1,lr}}; bl pt_lcd; pop {{r1,lr}}; cmp r0,#0; beq pop_stop;
+            {c("r2", MS_CLOCK)} ldr r0,[r2]; lsls r0,#1; adds r0,#1; b pop_post;
+        pop_stop:
+            movs r0,#0;
+        pop_post:
+            dmb ish; str r0,[r1]; bx lr;
 
-        # Helper: pop_clear_alpha(r0=alpha_base) -> zeroes landscape 384x88 or portrait 88x384 alpha + CACHE_CLEAN.
-        'pop_clear_alpha:push {r3-r7,lr};'
-        f'{c("r1", popup_state)}ldr r1,[r1,#8];cmp r1,#2;beq pop_ca_port;'
-        f'{c("r1", POP_Y * 0x2d0 + POP_X)}add r4,r0,r1;movs r5,#{POP_H};'
-        f'pop_ca_row:mov r1,r4;movs r2,#{POP_W // 4};movs r0,#0;'
-        'pop_ca_col:str r0,[r1],#4;subs r2,#1;bne pop_ca_col;'
-        f'mov r0,r4;movw r1,#{POP_W};{n(CACHE_CLEAN)}'
-        'add r4,r4,#0x2d0;subs r5,#1;bne pop_ca_row;'
-        'pop {r3-r7,pc};'
-        f'pop_ca_port:{c("r1", POP_P_Y * 0x2d0 + POP_P_X)}add r4,r0,r1;movw r5,#{POP_P_H};'
-        f'pop_cap_row:mov r1,r4;movs r2,#{POP_P_W // 4};movs r0,#0;'
-        'pop_cap_col:str r0,[r1],#4;subs r2,#1;bne pop_cap_col;'
-        f'mov r0,r4;movs r1,#{POP_P_W};{n(CACHE_CLEAN)}'
-        'add r4,r4,#0x2d0;subs r5,#1;bne pop_cap_row;'
-        'pop {r3-r7,pc};'
+        @ The display task owns the other three words (retired, shown, last draw).
+        plut_popup_tick:
+            push {{r4-r8,lr}}; sub sp,#96;
+            {c("r4", popup_state)}
+            ldr r5,[r4]; dmb ish; ldr r6,[r4,#8];
+            orrs r0,r5,r6; beq pt_idle;
+            bl pt_lcd; cmp r0,#0; beq pt_away;
+            {c("r0", VG_TARGET)} ldrb r0,[r0]; cmp r0,#{VG_OSD_TARGET}; bne pt_out;
+            {c("r0", MS_CLOCK)} ldr r7,[r0];
+            ldr r0,[r4,#12]; sub r8,r7,r0;
+            cmp r5,#0; beq pt_end;
+            ldr r0,[r4,#4]; cmp r5,r0; beq pt_out;
+            @ Unsigned age modulo 2^31 ms, including rollover of the camera clock.
+            lsls r0,r7,#1; subs r0,r0,r5; adds r0,#1;
+            movw r1,#{POPUP_WORK_TIMEOUT_MS * 2}; cmp r0,r1; bhs pt_retire;
+            cmp r6,#0; beq pt_paint;
+            cmp r8,#{POPUP_MIN_REPAINT_MS}; blo pt_out;
+        pt_paint:
+            mov r0,sp; {c("r1", popup_desc)} movs r2,#0x5c; {n(VG_MEMCPY, thumb=False)}
+            @ A callback may have yielded during the copy. Recheck before submitting.
+            bl pt_lcd; cmp r0,#0; beq pt_away;
+            {c("r0", VG_TARGET)} ldrb r0,[r0]; cmp r0,#{VG_OSD_TARGET}; bne pt_out;
+            ldr r0,[r4]; cmp r0,r5; bne pt_out;
+            mov r0,sp; {n(VG_IMAGE)}
+            movs r0,#1; str r0,[r4,#8]; str r7,[r4,#12]; b pt_out;
+        pt_idle:
+            ldr r0,[r4,#4]; cmp r0,#0; beq pt_out; str r5,[r4,#4]; b pt_out;
+        pt_end:
+            cmp r8,#{POPUP_HOLD_MS}; blo pt_out;
+        pt_retire:
+            str r5,[r4,#4]; cmp r6,#0; beq pt_out;
+            @ Portrait UI transforms the same centred image and rectangle together.
+            movw r0,#{VG_BLEND}; {n(VG_GETI)} mov r6,r0;
+            movw r0,#{VG_BLEND}; movw r1,#{VG_BLEND_SRC}; {n(VG_SETI)}
+            movw r0,#{popup_art.POS_X}; str r0,[sp];
+            movw r0,#{480 - popup_art.POS_Y - popup_art.HEIGHT}; str r0,[sp,#4];
+            movw r0,#{popup_art.WIDTH}; str r0,[sp,#8];
+            movw r0,#{popup_art.HEIGHT}; str r0,[sp,#12];
+            movs r0,#0; str r0,[sp,#16]; str r0,[sp,#20]; str r0,[sp,#24];
+            bl pt_lcd; cmp r0,#0; beq pt_restore;
+            {c("r0", VG_TARGET)} ldrb r0,[r0]; cmp r0,#{VG_OSD_TARGET}; bne pt_restore;
+            ldr r0,[r4]; cmp r0,r5; bne pt_restore;
+            mov r0,sp; {n(VG_RECT)}
+        pt_restore:
+            movw r0,#{VG_BLEND}; mov r1,r6; {n(VG_SETI)}
+        pt_away:
+            @ The camera owns redraw on a display change. Never erase on another target.
+            str r5,[r4,#4]; movs r0,#0; str r0,[r4,#8];
+        pt_out:
+            add sp,#96; pop {{r4-r8,pc}};
 
-        # Paint mode: check orientation, clear old box if shape changed, then record alpha_base.
-        f'pop_paint:{ori_check}'
-        'movs r4,#1;cmp r5,#0;it ne;movne r4,#2;'
-        f'{c("r0", popup_state)}ldr r1,[r0,#8];cmp r1,#0;beq pop_shape_ok;cmp r1,r4;beq pop_shape_ok;'
-        # Orientation changed while popup was up: erase old shape from live + recorded banks first.
-        'mov r0,r7;bl pop_clear_alpha;'
-        f'{c("r8", banks_addr)}ldr r0,[r8,#0];cmp r0,#0;beq pop_sc_b1;cmp r0,r7;beq pop_sc_b1;bl pop_clear_alpha;'
-        'pop_sc_b1:ldr r0,[r8,#4];cmp r0,#0;beq pop_shape_ok;cmp r0,r7;beq pop_shape_ok;bl pop_clear_alpha;'
-        f'pop_shape_ok:{c("r0", popup_state)}{c("r1", MS_CLOCK)}ldr r1,[r1];str r1,[r0,#4];'
-        'ldr r2,[r0,#0];cbz r2,pop_stamp;ldr r2,[r0,#12];cbz r2,pop_stamp;'
-        'ldr r2,[r0,#16];cmp r2,r5;bne pop_stamp;ldr r2,[r0,#24];cmp r2,r6;bne pop_stamp;'
-        'ldr r2,[r0,#28];cmp r2,r7;bne pop_stamp;ldr r2,[r0,#20];subs r2,r1,r2;'
-        f'cmp r2,#{POPUP_MIN_REPAINT_MS};blo pop_out;'
-        'pop_stamp:str r1,[r0,#20];str r5,[r0,#16];str r6,[r0,#24];str r7,[r0,#28];'
-        'movs r1,#1;str r1,[r0,#0];str r4,[r0,#8];str r1,[r0,#12];'
-        f'{c("r0", banks_addr)}'
-        'ldr r1,[r0,#0];cmp r1,#0;beq pop_rec0;cmp r1,r7;beq pop_rec_ok;'
-        'str r7,[r0,#4];b pop_rec_ok;'
-        'pop_rec0:str r7,[r0,#0];'
-        'pop_rec_ok:cmp r5,#0;bne pop_paint_port;'
-
-        # Landscape blit: 384x88 4-bit indexed sprite 1:1 (192 pixel pairs per row) + CACHE_CLEAN each row.
-        f'{c("r0", POP_Y * 0x5a0 + POP_X * 2)}add r6,r6,r0;'
-        f'{c("r0", POP_Y * 0x2d0 + POP_X)}add r7,r7,r0;'
-        f'{c("r5", bitmap_addr)}movs r8,#{POP_H};'
-        f'pop_row:mov r9,r6;mov r10,r7;movs r11,#{POP_W // 2};{c("r12", palette_addr)}'
-        'pop_pair:ldrb r0,[r5],#1;cmp r0,#0;beq pop_skip;'
-        'add r0,r12,r0,lsl #3;ldmia r0,{r2,r3};'
-        'str r2,[r9],#4;strh r3,[r10],#2;b pop_next;'
-        'pop_skip:adds r9,#4;adds r10,#2;'
-        'pop_next:subs r11,#1;bne pop_pair;'
-        f'mov r0,r6;movw r1,#{POP_W * 2};{n(CACHE_CLEAN)}'
-        f'mov r0,r7;movw r1,#{POP_W};{n(CACHE_CLEAN)}'
-        'add r6,r6,#0x5a0;add r7,r7,#0x2d0;'
-        'subs r8,#1;bne pop_row;'
-        'dsb sy;b pop_out;'
-
-        # Portrait blit: 88x384 at (316, 48). r5 = 2 (90 deg CW) or 1 (270 deg CCW).
-        f'pop_paint_port:{c("r0", POP_P_Y * 0x5a0 + POP_P_X * 2)}add r6,r6,r0;'
-        f'{c("r0", POP_P_Y * 0x2d0 + POP_P_X)}add r7,r7,r0;'
-        'cmp r5,#2;bne pop_p_270;'
-        f'{c("r0", bitmap_addr)}str r0,[sp,#0];movs r0,#{POP_W // 2};str r0,[sp,#4];'
-        f'movw r0,#{POP_W - 1};str r0,[sp,#8];mvn r0,#0;str r0,[sp,#12];b pop_p_go;'
-        f'pop_p_270:{c("r0", bitmap_addr + (POP_H - 1) * (POP_W // 2))}str r0,[sp,#0];'
-        f'mvn r0,#{POP_W // 2 - 1};str r0,[sp,#4];'
-        'movs r0,#0;str r0,[sp,#8];movs r0,#1;str r0,[sp,#12];'
-        f'pop_p_go:movw r8,#{POP_P_H};'
-        'pop_p_row:ldr r0,[sp,#8];lsrs r1,r0,#1;ldr r5,[sp,#0];add r5,r5,r1;'
-        'and r1,r0,#1;lsls r1,r1,#2;str r1,[sp,#16];'
-        'ldr r1,[sp,#12];add r0,r0,r1;str r0,[sp,#8];'
-        f'ldr r4,[sp,#4];mov r9,r6;mov r10,r7;movs r11,#{POP_P_W // 2};{c("r12", palette_addr)}'
-        'pop_p_pair:ldrb r0,[r5];add r5,r5,r4;ldrb r1,[r5];add r5,r5,r4;'
-        'ldr r2,[sp,#16];lsrs r0,r0,r2;and r0,r0,#15;lsrs r1,r1,r2;and r1,r1,#15;'
-        'orrs r0,r0,r1,lsl #4;beq pop_p_skip;'
-        'add r0,r12,r0,lsl #3;ldmia r0,{r2,r3};'
-        'str r2,[r9],#4;strh r3,[r10],#2;b pop_p_next;'
-        'pop_p_skip:adds r9,#4;adds r10,#2;'
-        'pop_p_next:subs r11,#1;bne pop_p_pair;'
-        f'mov r0,r6;movs r1,#{POP_P_W * 2};{n(CACHE_CLEAN)}'
-        f'mov r0,r7;movs r1,#{POP_P_W};{n(CACHE_CLEAN)}'
-        'add r6,r6,#0x5a0;add r7,r7,#0x2d0;'
-        'subs r8,#1;bne pop_p_row;'
-        'dsb sy;'
-        'pop_out:add sp,#28;pop {r4-r11,pc};'
-
-        # plut_popup_tick(): erase the dialog once it is shown and nothing stamped for
-        # POPUP_HOLD_MS. Called from the live-view MIPU gate and the overlay draw callback.
-        # Guard DISP1 MMIO (0x20146110) with VG_UI_PHASE in {1, 2} so standby/early wake
-        # cannot bus-hang when display clocks are gated.
-        'plut_popup_tick:push {r4,lr};'
-        f'{c("r4", popup_state)}ldr r0,[r4,#0];cmp r0,#0;beq pt_out;'
-        f'{c("r0", VG_UI_PHASE)}ldrb r0,[r0];cmp r0,#1;beq pt_ph_ok;cmp r0,#2;bne pt_out;'
-        'pt_ph_ok:'
-        f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[r4,#4];subs r0,r0,r1;'
-        f'movw r1,#{POPUP_HOLD_MS};ldr r2,[r4,#12];cbz r2,pt_cmp;movw r1,#{POPUP_WORK_TIMEOUT_MS};'
-        'pt_cmp:cmp r0,r1;blo pt_out;'
-        'ldrex r0,[r4];cmp r0,#0;beq pt_clrex;movs r1,#0;strex r2,r1,[r4];cmp r2,#0;bne pt_out;dmb sy;'
-        f'movs r0,#{POP_CLEAR};bl plut_draw_popup;b pt_out;'
-        'pt_clrex:clrex;'
-        'pt_out:pop {r4,pc};'
-    )
+        pt_lcd:
+            {c("r0", VG_UI_PHASE)} ldrb r0,[r0]; subs r0,#1; cmp r0,#1; bhi pt_no;
+            {c("r0", VG_VIEW_KIND)} ldrb r0,[r0]; cmp r0,#0; bne pt_no;
+            {c("r0", VG_BUSY0)} ldr r0,[r0]; cmp r0,#0; bne pt_no;
+            {c("r0", VG_BUSY1)} ldr r0,[r0]; cmp r0,#0; bne pt_no;
+            {c("r0", VIDEO_MODE_A)} ldr r0,[r0]; cmp r0,#0; bne pt_no;
+            {c("r0", PHOTO_BACKEND)} ldrb r0,[r0]; cmp r0,#1; bne pt_no;
+            {c("r0", SNAPSHOT)} ldr r0,[r0]; and r0,r0,#3; cmp r0,#1; bne pt_no;
+            movs r0,#1; bx lr;
+        pt_no:
+            movs r0,#0; bx lr;
+    '''
 
 
 def _check_pages_asm():
@@ -588,24 +518,18 @@ def _apply_nv16_src():
     Plane cache maintenance is batched in _hook_asm via plut_cache_range.
     """
     # Stack layout (104 bytes):
-    # [0]=ys, [4]=cs, [8]=width, [12]=rows_left, [16]=y_row, [20]=uv_row, [24]=x_rem, [28]=total_rows
+    # [0]=ys, [4]=cs, [8]=width, [12]=rows_left, [16]=y_row, [20]=uv_row, [24]=x_rem
     # [32..63]=y_buf (32B), [64..95]=uv_buf (32B), [96]=strength
     return (
         'plut_apply_nv16:push {r4-r11,lr};sub sp,#108;'
         'ldr r4,[r0,#0];ldr r5,[r0,#4];'
         'ldr r1,[r0,#8];str r1,[sp,#8];'
-        'ldr r1,[r0,#12];str r1,[sp,#12];ldr r2,[r0,#28];tst r2,#2;it ne;movne r1,#0;str r1,[sp,#28];'
+        'ldr r1,[r0,#12];str r1,[sp,#12];'
         'ldr r1,[r0,#16];str r1,[sp,#0];'
         'ldr r1,[r0,#20];str r1,[sp,#4];'
         'ldr r1,[r0,#44];str r1,[sp,#96];'
         'ldr r8,[r0,#24];'
-        # Show centered 'LUT ...' toast once for full-size frames (height >= 512).
-        'ldr r1,[sp,#28];cmp r1,#512;blo nv16_row;'
-        'movs r0,#0;bl plut_draw_popup;'
         'nv16_row:ldr r7,[sp,#12];cmp r7,#0;beq nv16_done;'
-        f'tst r7,#{POPUP_REPAINT_ROWS - 1};bne nv16_np;ldr r1,[sp,#28];cmp r1,#512;blo nv16_np;'
-        'movs r0,#0;bl plut_draw_popup;'
-        'nv16_np:'
         'ldr r6,[sp,#8];str r4,[sp,#16];str r5,[sp,#20];str r6,[sp,#24];'
 
         # 32-byte burst loop: 8 iterations of 4 pixels (2 pairs) with 2-quad lookahead PLD.
@@ -668,9 +592,7 @@ def _apply_nv16_src():
         'nv16_row_end:ldr r4,[sp,#16];ldr r5,[sp,#20];'
         'ldr r0,[sp,#0];add r4,r4,r0;ldr r0,[sp,#4];add r5,r5,r0;'
         'ldr r7,[sp,#12];subs r7,#1;str r7,[sp,#12];b nv16_row;'
-        'nv16_done:ldr r1,[sp,#28];cmp r1,#512;blo nv16_exit;'
-        f'movs r0,#{POP_DONE};bl plut_draw_popup;'
-        'nv16_exit:add sp,#108;pop {r4-r11,pc};'
+        'nv16_done:add sp,#108;pop {r4-r11,pc};'
     )
 
 
@@ -688,15 +610,12 @@ def _apply_nv12_src():
         'plut_apply_nv12:push {r4-r11,lr};sub sp,#140;'
         'ldr r4,[r0,#0];ldr r5,[r0,#4];'
         'ldr r1,[r0,#8];str r1,[sp,#8];'
-        'ldr r1,[r0,#12];str r1,[sp,#12];ldr r2,[r0,#28];tst r2,#2;it ne;movne r1,#0;str r1,[sp,#136];'
+        'ldr r1,[r0,#12];str r1,[sp,#12];'
         'ldr r1,[r0,#16];str r1,[sp,#0];'
         'ldr r1,[r0,#20];str r1,[sp,#4];'
         'ldr r1,[r0,#44];str r1,[sp,#36];'
         'ldr r8,[r0,#24];'
         'nv12_row:ldr r7,[sp,#12];cmp r7,#2;blo nv12_done;'
-        f'tst r7,#{POPUP_REPAINT_ROWS - 2};bne nv12_np;ldr r1,[sp,#136];cmp r1,#512;blo nv12_np;'
-        'movs r0,#0;bl plut_draw_popup;'
-        'nv12_np:'
         'ldr r1,[sp,#0];add r12,r4,r1;str r4,[sp,#16];str r5,[sp,#20];str r12,[sp,#28];'
         'ldr r6,[sp,#8];str r6,[sp,#24];'
 
@@ -762,9 +681,7 @@ def _apply_nv12_src():
         'nv12_row_end:ldr r4,[sp,#16];ldr r5,[sp,#20];'
         'ldr r0,[sp,#0];add r4,r4,r0,lsl #1;ldr r0,[sp,#4];add r5,r5,r0;'
         'ldr r7,[sp,#12];subs r7,#2;str r7,[sp,#12];b nv12_row;'
-        'nv12_done:ldr r1,[sp,#136];cmp r1,#512;blo nv12_exit;'
-        f'movs r0,#{POP_DONE};bl plut_draw_popup;'
-        'nv12_exit:add sp,#140;pop {r4-r11,pc};'
+        'nv12_done:add sp,#140;pop {r4-r11,pc};'
     )
 
 
@@ -1259,7 +1176,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'cmp r6,#{HUD_ERASE};beq ht_erase;'
         f'{c("r0", MS_CLOCK)}ldr r5,[r0];ldr r7,[r4,#4];subs r7,r5,r7;'
         f'{c("r0", timeout_ms)}cmp r7,r0;bhs ht_erase;'
-        f'mov r0,sp;{c("r1", hud_desc)}movs r2,#0x5c;{n(0x10198A48, thumb=False)}'
+        f'mov r0,sp;{c("r1", hud_desc)}movs r2,#0x5c;{n(VG_MEMCPY, thumb=False)}'
         f'{c("r0", hud_pixels)}str r0,[sp,#8];'
         f'mov r0,sp;{n(VG_IMAGE)}b ht_done;'
         # The i-menu picker: drawn on the screen layer while the photo i-menu grid shows (view 3,
@@ -1270,7 +1187,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'{c("r0", IMENU_SUBSTATE)}ldrb r0,[r0];cmp r0,#0;bne ht_erase_pk;'
         f'{c("r0", IMENU_NAV_STATE)}ldrb r0,[r0];cmp r0,#0;bne ht_erase_pk;'
         'ht_picker:'
-        f'mov r0,sp;{c("r1", picker_desc)}movs r2,#0x5c;{n(0x10198A48, thumb=False)}'
+        f'mov r0,sp;{c("r1", picker_desc)}movs r2,#0x5c;{n(VG_MEMCPY, thumb=False)}'
         f'{c("r0", hud_pixels)}str r0,[sp,#8];'
         f'mov r0,sp;{n(VG_IMAGE)}b ht_done;'
         'ht_erase:'
@@ -1464,11 +1381,11 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         'cmp r0,#0;beq err_mode;cmp r0,#0x100;beq err_trans;cmp r0,#0x200;beq err_mem;'
         'cmp r0,#2;bne uv_cache_done;movs r0,#1;str r0,[sp,#28];'
 
-        # The primary output owns the popup from the first table read to the last cache clean.
+        # The primary output publishes progress from the first table read to the last cache clean.
         # Secondary/preview encodes use the same color transform without touching its lifetime.
         'uv_cache_done:cmp r9,#0;bne prep_table;'
         + begin_time(48)
-        + f'movs r0,#{POP_PAINT};bl plut_draw_popup;'
+        + f'movs r0,#{POP_START};bl plut_capture_event;'
         + end_time(48)
         + 'prep_table:'
         + begin_time(52)
@@ -1485,7 +1402,7 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         f'ldr r0,[sp,#4];ldr r1,[sp,#40];{c("r2", CACHE_CLEAN_INVALIDATE | 1)}bl plut_cache_range;'
 
         # Apply YF4 transform in place, with the kernel for the loaded table size.
-        'no_pre_ci:ldr r0,[sp,#28];orr r0,r0,#2;str r0,[sp,#28];'
+        'no_pre_ci:'
         f'ldr r0,[r7,#{ST_STRENGTH}];cmp r0,#3;it hi;movhi r0,#0;str r0,[sp,#44];'
         f'ldr r1,[r7,#{ST_SHIFT}];mov r0,sp;'
         + _apply_asm(parallel)
@@ -1498,7 +1415,7 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         + end_time(56)
         + f'movs r0,#{R_OK};'
         f'finish_work:cmp r9,#0;bne record_done;push {{r0,r1}};movs r0,#{POP_DONE};'
-        'bl plut_draw_popup;pop {r0,r1};b record_done;'
+        'bl plut_capture_event;pop {r0,r1};b record_done;'
 
         f'err_desc:movs r0,#{R_DESCRIPTOR};b record_done;'
         f'err_mode:movs r0,#{R_MODE};b record_done;'
@@ -1566,7 +1483,7 @@ def _teardown_gate_asm(get, state_offset, release_fn):
     )
 
 
-def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick_fn=None, popup_tick=None):
+def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap):
     """Hook at 0x100C9092(r0=mipu_handle, r1=param_struct, r2, r3) for 60fps MIPU Live View LUT preview.
 
     Only intercepts the 5 Live View / Video return addresses (MIPU0/1 init 0x42180802 and
@@ -1581,17 +1498,8 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
         return f'{c(reg, stock_snap + SNAP_CUR)}ldr {reg},[{reg}];'
 
     lv_checks = ''.join(f'{c("r12", site)}cmp lr,r12;beq mipu_lv_hit;' for site in MIPU_LV_RETURN_SITES)
-    hud_check = ''
-    if hud_state and tick_fn:
-        hud_check = (
-            f'{c("r0", hud_state)}ldr r1,[r0,#8];cbz r1,mipu_hud_ok;'
-            f'{n(tick_fn)}'
-            'mipu_hud_ok:'
-        )
-    # Every MIPU call (live view runs it each frame) first lets the capture dialog time out.
-    popup = f'push {{r0-r5,r12,lr}};{n(popup_tick)}pop {{r0-r5,r12,lr}};' if popup_tick else ''
     return (
-        f'mipu_gate:{popup}{lv_checks}'
+        f'mipu_gate:{lv_checks}'
         # Diagnostics (block 1 +SNAP_DIAG): stock parameter applies from other sites:
         # +0 calls passing TONE, +4 last such caller, +8 all calls, +12 last caller.
         'push {r0-r3};'
@@ -1623,7 +1531,6 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
         'ldr r0,[r4,#4];cmp r0,#1;bne mipu_lv_go;ldr r0,[r5,#0xcc];cmp r0,#0;bne mipu_ret;'
         'mipu_lv_go:'
         f'{n(get)}cmp r0,#0;beq mipu_ret;'
-        + hud_check +
         # Select this instance's snapshot block (handle byte +4) for snap / overlay / restore.
         f'ldrb r0,[r4,#4];{c("r1", stock_snap)}cmp r0,#1;bne mipu_k0;{c("r2", STOCK_SNAP_BYTES)}add r1,r1,r2;'
         f'mipu_k0:{c("r2", stock_snap + SNAP_CUR)}str r1,[r2];'
@@ -1873,9 +1780,9 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
     )
 
 
-def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf,
+def build_core(address, get, state_offset, mipu_buf,
                cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
-               hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, ram_offset=None, portrait_offset=None,
+               hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, popup_desc=0, ram_offset=None,
                smp_job=0, log_append=0):
     """Assemble the Photo LUT hook + loader + NV16/NV12 kernels + cache/HUD as one block.
 
@@ -1892,7 +1799,7 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
       +36: plut_open_slot(slot)
       +40: plut_draw_picker(slot) (<0 erases)
       +44: plut_picker_on()       (1 while the i-menu picker is shown or pending)
-      +48: plut_popup_tick()      (erase the capture dialog once the shot's LUT work is over)
+      +48: plut_popup_tick()      (OpenVG graphics task only)
     """
     entries = ('photo_lut_hook', 'plut_release_pool', 'plut_ensure_loaded', 'plut_scan_slots',
                'plut_apply_preview', 'plut_slot_name', 'plut_next_slot', 'plut_draw_hud', 'plut_hud_tick',
@@ -1930,7 +1837,7 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
         + _blend_asm()
         + ''.join(_apply_nv16_asm(shift) + _apply_nv12_asm(shift) for shift in TABLE_SHIFTS)
         + (_select_kernel_asm() + photo_lut_smp.assembly(smp_job, CACHE_CLEAN, RTOS_SLEEP) if smp_job else '')
-        + _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=get, portrait_offset=portrait_offset)
+        + _popup_asm(popup_state, popup_desc)
         + _check_pages_asm()
     )
     if ram_offset is not None:
@@ -1966,19 +1873,13 @@ def add(plan, downstream=False):
     plut_get = int(control['functions']['plut_get'], 16) & ~1
     is_card = bool(getattr(plan, 'card', False))
 
-    sprite, palette = popup_art.sprite_and_palette(plan.image)
-    bitmap_addr = plan.alloc(sprite)
-    palette_addr = plan.alloc(popup_art.pair_palette(palette))
     ram_offset = control.get('ram_offset')
     if ram_offset is not None:
         # Flash builds: markers for the RAM area in the menu block (ramify, ram_layout).
         ram, _ = ram_layout()
-        banks_addr, popup_state = RAM_MARK + ram['banks'], RAM_MARK + ram['popup_state']
         mipu_buf, cache_addr = RAM_MARK + ram['mipu_buf'], RAM_MARK + ram['cache']
         hdr_buf = RAM_MARK + ram['hdr_buf']          # 64-byte aligned: FS_READ uses DMA
     else:
-        banks_addr = plan.alloc(bytes(8))
-        popup_state = plan.alloc(bytes(POPUP_STATE_BYTES))
         mipu_buf = plan.alloc(bytes(MIPU_TOTAL_BYTES))
         cache_addr = plan.alloc(bytes(CACHE_BYTES))
         hdr_raw = plan.alloc(bytes(YF4_HEADER_BYTES + 64))
@@ -1998,18 +1899,24 @@ def add(plan, downstream=False):
     hud_desc = plan.alloc(vg_descriptor(hud_pixels, hud_art.HUD_W, hud_art.HUD_H, hud_art.HUD_X, hud_art.HUD_Y))
     picker_desc = plan.alloc(vg_descriptor(hud_pixels, hud_art.PICKER_W, hud_art.PICKER_H, hud_art.PICKER_X, hud_art.PICKER_Y))
 
-    portrait_ctrl = plan.features.get('portrait_ui_control')
-    portrait_offset = portrait_ctrl['state_offset'] if portrait_ctrl else None
+    # A direct EG invokes the HUD from the IMU task. Never draw a progress
+    # dialog there or in card configurations without the graphics callback.
+    popup_state = popup_desc = 0
+    if is_card and getattr(plan, 'overlay_available', False):
+        pixels = plan.alloc(popup_art.rgba_pixels(plan.image), alignment=hud_art.HUD_PIXEL_ALIGN)
+        popup_desc = plan.alloc(vg_descriptor(pixels, popup_art.WIDTH, popup_art.HEIGHT,
+                                              popup_art.POS_X, popup_art.POS_Y))
+        popup_state = plan.alloc(bytes(POPUP_STATE_BYTES))
     smp_job = log_append = 0
     if is_card:
         photo_lut_smp.verify_stock(plan.image)
         smp_job = plan.alloc(bytes(photo_lut_smp.JOB_BYTES))
         log_append = photo_lut_log.add(plan, FS_OPEN, FS_CLOSE, CACHE_CLEAN)
     core_addr, core_code = plan.emit(
-        build_core, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf,
+        build_core, get, control['state_offset'], mipu_buf,
         cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
         hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc, popup_state=popup_state,
-        ram_offset=ram_offset, portrait_offset=portrait_offset, smp_job=smp_job, log_append=log_append,
+        popup_desc=popup_desc, ram_offset=ram_offset, smp_job=smp_job, log_append=log_append,
     )
     hook_addr = core_addr + ENTRY_HOOK
     release_addr = core_addr + ENTRY_RELEASE
@@ -2025,7 +1932,7 @@ def add(plan, downstream=False):
         plan.put(int(control['core_cell'], 16), struct.pack('<I', core_addr))
 
     # Install 60fps MIPU Live View / Video preview hook at 0x100C9092 (Still Capture untouched).
-    mipu_src = _mipu_hook_asm(get, control['state_offset'], mipu_buf, stock_snap, popup_tick=core_addr + ENTRY_POPUP_TICK)
+    mipu_src = _mipu_hook_asm(get, control['state_offset'], mipu_buf, stock_snap)
     if ram_offset is not None:
         mipu_src = ramify(mipu_src, ram_offset)
     mipu_addr, _ = plan.assemble(mipu_src, MIPU_HOOK_BYTES)
@@ -2055,6 +1962,7 @@ def add(plan, downstream=False):
         hud_tick=hex(tick_addr | 1),
         popup_tick=hex((core_addr + ENTRY_POPUP_TICK) | 1),
         popup_state=hex(popup_state),
+        popup_renderer='LCD OpenVG callback' if popup_desc else 'disabled',
         table_shifts=list(TABLE_SHIFTS),
         core_bytes=len(core_code),
         teardown_site=hex(POOL_TEARDOWN),
