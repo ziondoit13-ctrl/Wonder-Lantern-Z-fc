@@ -25,6 +25,8 @@ def assembly(job, cache_clean, sleep):
 
     The token compares generation and state atomically. A delayed worker cannot
     claim a later frame. Only the owner of the bottom half can write its planes.
+    The caller uses descriptor offsets 36/40 as its post-transform clean spans.
+    They stay full-frame until the peer has finished both of its cache cleans.
     """
     return f'''
     lut_parallel:
@@ -77,7 +79,13 @@ def assembly(job, cache_clean, sleep):
         clrex; adds r1,r10,#2; cmp r0,r1; beq parallel_done;
         movs r0,#1; {n(sleep)} b join;
     parallel_done:
-        dmb sy; movs r0,#2; b done;
+        dmb sy;
+        ldr r0,[r4,#8]; ldr r1,[r4,#16]; subs r2,r8,#1;
+        mla r1,r2,r1,r0; str r1,[r4,#36];
+        subs r2,r6,#1; lsr r8,r8,r2;
+        ldr r1,[r4,#20]; subs r2,r8,#1;
+        mla r1,r2,r1,r0; str r1,[r4,#40];
+        movs r0,#2; b done;
     start_failed:
         subs r0,r10,#1; str r0,[r7]; dmb sy;
     single:
