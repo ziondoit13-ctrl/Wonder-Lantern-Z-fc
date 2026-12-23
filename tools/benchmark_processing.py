@@ -5,6 +5,7 @@ from pathlib import Path
 import random
 import statistics
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -61,15 +62,35 @@ def measure_effects(repeat):
     measure('F5 face 480x540', repeat, portrait, sha)
 
 
+def measure_file(repeat):
+    """Include source parsing, grid resampling, both preview blocks and disk writes."""
+    with tempfile.TemporaryDirectory() as folder:
+        cube = Path(folder, 'check_17.cube')
+        table = Path(folder, 'LUT01.YF4')
+        b, g, r = np.indices((17, 17, 17), dtype=np.float64) / 16
+        rows = np.stack((0.9*r + 0.1*g, 0.97*g + 0.03*b, 0.8*b + 0.2*r), axis=-1)
+        cube.write_text('LUT_3D_SIZE 17\n' + ''.join('%.10f %.10f %.10f\n' % tuple(row)
+                                                    for row in rows.reshape(-1, 3)), encoding='ascii')
+
+        def file_digest(result):
+            with Path(result['output']).open('rb') as f:
+                return hashlib.file_digest(f, 'sha256').hexdigest()
+
+        measure('17^3 .cube to YF4', repeat, lambda: photo_lut.build_yf4_file(cube, table), file_digest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repeat', type=int, default=3)
     parser.add_argument('--preview', action='store_true', help='also time the MP01 + HS01 fit')
     parser.add_argument('--effects', action='store_true', help='also time film grain, soft focus and skin softening')
+    parser.add_argument('--convert', action='store_true', help='time conversion from a .cube file to a YF4 file')
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error('--repeat must be positive')
     print(f'Python {sys.version.split()[0]} / NumPy {np.__version__} / median of {args.repeat}')
+    if args.convert:
+        measure_file(args.repeat)
     if args.effects:
         measure_effects(args.repeat)
     rng = random.Random(181)
