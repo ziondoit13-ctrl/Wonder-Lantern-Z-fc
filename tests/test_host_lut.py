@@ -124,6 +124,33 @@ class HostLookup(unittest.TestCase):
 
 
 class PreviewFitting(unittest.TestCase):
+    def test_grid_resampling_matches_generic_trilinear_at_rounding_boundaries(self):
+        rng = np.random.default_rng(181)
+        dz, dy, dx = np.indices((65, 65, 65), dtype=np.float64) / 64
+        coords = np.stack((dx, dy, dz), axis=-1)
+        for n in (2, 17, 33, 64, 65):
+            with self.subTest(size=n):
+                grid = rng.uniform(-0.05, 1.05, (n, n, n, 3))
+                grid[::2, ::2, ::2, 0] = 0.5 / 65535
+                original = grid.copy()
+                expanded = grid if n == 65 else p.trilinear_cube_numpy(grid, coords)
+                expected = np.floor(np.clip(expanded, 0, 1) * 65535 + 0.5).astype(np.uint16)
+                result = p.resample_to_65_u16(n, grid)
+                self.assertTrue(result.flags.c_contiguous)
+                np.testing.assert_array_equal(result, expected)
+                np.testing.assert_array_equal(original, grid)
+        with self.assertRaises(ValueError):
+            p.resample_to_65_u16(2, np.full((8, 3), np.inf))
+
+    def test_gain_interpolation_retains_both_endpoints_and_all_knots(self):
+        knots = np.array([0.0, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0])
+        y = np.r_[-0.25, np.nextafter(knots, 0.0), knots, np.nextafter(knots, 1.0), 1.25]
+        gains = [2.0, 0.75, 0.0, 1.5, 2.25]
+        cb, cr = 0.2 - y * 0.3, y * 0.3 - 0.1
+        scale = np.interp(np.clip(y, 0, 1), knots, [gains[0], *gains, gains[-1]])
+        expected = p._y2c_rgb((y, cb * scale, cr * scale))
+        np.testing.assert_array_equal(p._y2c_rgb((y, cb, cr), gains), expected)
+
     def test_grouped_jacobian_matches_individual_perturbations(self):
         rng = np.random.default_rng(181)
         rgb = rng.random((130, 3))

@@ -160,14 +160,36 @@ def trilinear_cube_numpy(cube_4d, coords):
 def resample_to_65_u16(size, rows):
     """Resample a 17^3/33^3/65^3 .cube to a (65, 65, 65, 3) uint16 grid (matches Z6 prepare_looks.py)."""
     import numpy as np
+    if not 2 <= size <= 65:
+        raise ValueError('Expected a .cube size from 2 to 65')
     t = np.asarray(rows, dtype=np.float64).reshape(size, size, size, 3)
-    if size != 65:
-        z, y, x = np.meshgrid(np.linspace(0.0, 1.0, 65),
-                              np.linspace(0.0, 1.0, 65),
-                              np.linspace(0.0, 1.0, 65), indexing='ij')
-        nodes = np.stack((x, y, z), axis=-1)
-        t = trilinear_cube_numpy(t, nodes)
-    return np.floor(np.clip(t, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
+    if not np.isfinite(t).all():
+        raise ValueError('Non-finite .cube entries')
+    if size == 65:
+        return np.floor(np.clip(t, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
+
+    # All three axes have the same 65 coordinates. Avoid materializing
+    # three full meshes and eight RGB volumes. Keep the original corner
+    # accumulation order so values on a u16 rounding boundary stay exact.
+    pos = np.arange(65) * ((size - 1) / 64.0)
+    lo = np.minimum(pos.astype(np.intp), size - 2)
+    frac = pos - lo
+    axis = ((lo, 1.0 - frac), (lo + 1, frac))
+    cube = np.ascontiguousarray(t.transpose(0, 3, 1, 2))
+    result = np.empty((65, 65, 65, 3), dtype=np.uint16)
+    for start in range(0, 65, 4):
+        slab = slice(start, start + 4)
+        values = np.zeros((len(pos[slab]), 3, 65, 65))
+        for iz, wz in axis:
+            z = cube[iz[slab]]
+            for iy, wy in axis:
+                yz = z.take(iy, axis=2)
+                wyz = wz[slab, None] * wy
+                for ix, wx in axis:
+                    values += yz.take(ix, axis=3) * (wyz[..., None] * wx)[:, None, :, :]
+        np.clip(values, 0.0, 1.0, out=values)
+        result[slab] = np.floor(values * 65535.0 + 0.5).transpose(0, 2, 3, 1)
+    return result
 
 
 def _expand_rgb(grid, low, weight):
@@ -242,10 +264,13 @@ def _tone_input(rgb_lin, cmat_6, gamma):
 
 def _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=2.2, stock_y2c=STOCK_Y2C_BOOST):
     """EXPEED 6 MIPU stages 1-2 (CMAT -> TONE -> post-TONE stock Y2C) returning (y, cb, cr)."""
+    return _tone_to_ycc(_tone_input(rgb_lin, cmat_6, gamma), tones_f, stock_y2c)
+
+
+def _tone_to_ycc(x, tones_f, stock_y2c=STOCK_Y2C_BOOST):
     import numpy as np
-    x = _tone_input(rgb_lin, cmat_6, gamma)
     gam = x * 16.0
-    out = np.empty_like(rgb_lin)
+    out = np.empty_like(x)
     for ch in range(3):
         lo = np.minimum(15, gam[..., ch].astype(np.int32))
         fr = gam[..., ch] - lo
@@ -265,13 +290,21 @@ def _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=2.2, stock_y2c=STOCK_Y2C_B
 
 def _mipu_forward(rgb_lin, tones_f, cmat_6, y2c_5, gamma=2.2, stock_y2c=STOCK_Y2C_BOOST):
     """Exact differentiable forward simulation of the EXPEED 6 MIPU 3-stage pipeline."""
+    ycc = _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=gamma, stock_y2c=stock_y2c)
+    return _y2c_rgb(ycc, y2c_5)
+
+
+_Y2C_ANCHORS = (0.125, 0.25, 0.5, 0.75, 0.875)
+
+
+def _y2c_rgb(ycc, gains=None):
     import numpy as np
-    y, cb, cr = _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=gamma, stock_y2c=stock_y2c)
-    anchors_x = np.array([0.0, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0])
-    anchors_y = np.array([y2c_5[0], y2c_5[0], y2c_5[1], y2c_5[2], y2c_5[3], y2c_5[4], y2c_5[4]])
-    scale = np.interp(y, anchors_x, anchors_y)
-    cb = cb * scale
-    cr = cr * scale
+    y, cb, cr = ycc
+    if gains is not None:
+        # np.interp extends both ends with the nearest anchor.
+        scale = np.interp(y, _Y2C_ANCHORS, gains)
+        cb = cb * scale
+        cr = cr * scale
     r2 = np.clip(y + 1.402 * cr, 0.0, 1.0)
     g2 = np.clip(y - 0.344136 * cb - 0.714136 * cr, 0.0, 1.0)
     b2 = np.clip(y + 1.772 * cb, 0.0, 1.0)
@@ -349,13 +382,13 @@ def compile_grid65_to_mipu_legacy(grid65_u16):
     cr_t = 0.5 * tgt[..., 0] - 0.418688 * tgt[..., 1] - 0.081312 * tgt[..., 2]
     w2d = w[..., 0]
 
-    def fit_y2c(cmat_6):
-        pred = _mipu_forward(rgb_lin, tones_f, cmat_6, [1.0] * 5)
+    def fit_y2c(ycc):
+        pred = _y2c_rgb(ycc)
         y_p = 0.299 * pred[..., 0] + 0.587 * pred[..., 1] + 0.114 * pred[..., 2]
         cb_p = -0.168736 * pred[..., 0] - 0.331264 * pred[..., 1] + 0.5 * pred[..., 2]
         cr_p = 0.5 * pred[..., 0] - 0.418688 * pred[..., 1] - 0.081312 * pred[..., 2]
         out_y2c = []
-        for anc in (0.125, 0.25, 0.5, 0.75, 0.875):
+        for anc in _Y2C_ANCHORS:
             bw_m = np.exp(-0.5 * ((y_p - anc) / 0.14) ** 2) * w2d
             den = float(np.sum(bw_m * (cb_p * cb_p + cr_p * cr_p)))
             num = float(np.sum(bw_m * (cb_p * cb_t + cr_p * cr_t)))
@@ -363,16 +396,15 @@ def compile_grid65_to_mipu_legacy(grid65_u16):
             out_y2c.append(ratio)
         return out_y2c
 
-    def loss_fn(cmat_6, y2c_5):
-        pred = _mipu_forward(rgb_lin, tones_f, cmat_6, y2c_5)
-        diff = pred - tgt
-        # Weight chroma error slightly higher (1.5x) for accurate hue/saturation match
-        return float(np.sum(w * (diff * diff)))
+    def evaluate(cmat_6):
+        ycc = _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6)
+        gains = fit_y2c(ycc)
+        diff = _y2c_rgb(ycc, gains) - tgt
+        return gains, float(np.sum(w * (diff * diff)))
 
     # Coordinate pattern search over 6 CMAT off-diagonal terms with closed-form Y2C re-fit
     cmat_6 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    y2c_5 = fit_y2c(cmat_6)
-    best_loss = loss_fn(cmat_6, y2c_5)
+    y2c_5, best_loss = evaluate(cmat_6)
     for step in (0.16, 0.08, 0.04, 0.02, 0.01, 0.005):
         for _ in range(3):
             improved = False
@@ -384,8 +416,7 @@ def compile_grid65_to_mipu_legacy(grid65_u16):
                     a01, a02, a10, a12, a20, a21 = cand
                     if min(1.0 - a01 - a02, 1.0 - a10 - a12, 1.0 - a20 - a21) < 0.15:
                         continue
-                    cand_y2c = fit_y2c(cand)
-                    l_val = loss_fn(cand, cand_y2c)
+                    cand_y2c, l_val = evaluate(cand)
                     if l_val < best_loss - 1e-7:
                         cmat_6, y2c_5, best_loss = cand, cand_y2c, l_val
                         improved = True
@@ -718,47 +749,64 @@ def _lm_refine_mipu(rgb_lin, target_lab, sw, start, sectors=None, iterations=40,
     import numpy as np
     smooth = 0.5
 
+    def through_hsl(x, tones):
+        ycc = _tone_to_ycc(x, tones)
+        return ycc if sectors is None else _hsl_ycc(ycc, sectors)
+
+    def colors(ycc, gains):
+        return (_srgb_to_lab(_y2c_rgb(ycc, gains)) - target_lab) * sw[:, None]
+
+    def curvature(t):
+        return (t[:, 2:] - 2 * t[:, 1:-1] + t[:, :-2]) * (100.0 * smooth)
+
     def residuals(p):
         tones = p[6:57].reshape(3, 17)
-        if sectors is None:
-            rgb_p = _mipu_forward(rgb_lin, tones, list(p[:6]), list(p[57:62]))
-        else:
-            rgb_p = _mipu_forward_hsl(rgb_lin, tones, list(p[:6]), list(p[57:62]), sectors)
-        pred = _srgb_to_lab(rgb_p)
-        bend = (tones[:, 2:] - 2 * tones[:, 1:-1] + tones[:, :-2]).ravel() * (100.0 * smooth)
-        creg = p[:6] * cmat_reg
-        return np.concatenate((((pred - target_lab) * sw[:, None]).ravel(), bend, creg))
+        x = _tone_input(rgb_lin, p[:6], 2.2)
+        pred = colors(through_hsl(x, tones), p[57:])
+        return np.concatenate((pred.ravel(), curvature(tones).ravel(), p[:6] * cmat_reg))
 
     p = _project(start)
     r = residuals(p)
     c, lam, eps = float(r @ r), 1e-3, 1e-4
     n = rgb_lin.shape[0]
+    samples = np.arange(n)
     for _ in range(iterations):
         jac = np.zeros((r.size, p.size))
-        for k in (*range(6), *range(57, 62)):
+        for k in range(6):
             q = p.copy()
             q[k] += eps
             jac[:, k] = (residuals(q) - r) / eps
 
-        # A sample uses two adjacent nodes of a tone curve. Each curvature
-        # residual uses three. Perturbing every third node at once therefore
-        # gives exactly the same finite differences in 9 calls instead of 51.
+        # Both the tone and gain curves are linearly interpolated. Each
+        # pixel sees only one even and one odd node per curve. Perturb all
+        # nodes of the same parity at once and scatter to their own columns.
+        tones = p[6:57].reshape(3, 17)
+        gains = p[57:]
         x = _tone_input(rgb_lin, p[:6], 2.2)
         left = np.minimum((x * 16).astype(np.int32), 15)
         pixels = jac[:3 * n].reshape(n, 3, -1)
+        base = r[:3 * n].reshape(n, 3)
+        # Compute the three-node curvature differences separately.
+        bends = curvature(tones[:, :, None] + eps * np.eye(17))
         for channel in range(3):
             first = 6 + 17 * channel
             bend = 3 * n + 15 * channel
-            for group in range(3):
-                q = p.copy()
-                q[first + group:first + 17:3] += eps
-                diff = (residuals(q) - r) / eps
-                samples = diff[:3 * n].reshape(n, 3)
-                for k in range(group, 17, 3):
-                    active = (left[:, channel] == k) | (left[:, channel] == k - 1)
-                    pixels[active, :, first + k] = samples[active]
-                    rows = slice(bend + max(k - 2, 0), bend + min(k + 1, 15))
-                    jac[rows, first + k] = diff[rows]
+            rows = slice(bend, bend + 15)
+            jac[rows, first:first + 17] = (bends[channel] - r[rows, None]) / eps
+            for parity in (0, 1):
+                q = tones.copy()
+                q[channel, parity::2] += eps
+                diff = (colors(through_hsl(x, q), gains) - base) / eps
+                lo = left[:, channel]
+                pixels[samples, :, first + lo + ((lo + parity) & 1)] = diff
+
+        ycc = through_hsl(x, tones)
+        lo = np.clip(np.searchsorted(_Y2C_ANCHORS, ycc[0], side='right') - 1, 0, 3)
+        for parity in (0, 1):
+            q = gains.copy()
+            q[parity::2] += eps
+            diff = (colors(ycc, q) - base) / eps
+            pixels[samples, :, 57 + lo + ((lo + parity) & 1)] = diff
         jtj, jtr = jac.T @ jac, jac.T @ r
         improved = False
         for _ in range(8):
@@ -810,9 +858,13 @@ def compile_grid65_to_mipu(grid65_u16, iterations=40):
 
 def _mipu_forward_hsl(rgb_lin, tones_f, cmat_6, y2c_5, sectors_q8, gamma=2.2, stock_y2c=STOCK_Y2C_BOOST):
     """Forward simulation of EXPEED 6 MIPU 4-stage pipeline: CMAT -> TONE -> stock Y2C -> 32-sector HSL -> Y2C."""
-    import numpy as np
-    y, cb, cr = _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=gamma, stock_y2c=stock_y2c)
+    ycc = _mipu_stage12_ycc(rgb_lin, tones_f, cmat_6, gamma=gamma, stock_y2c=stock_y2c)
+    return _y2c_rgb(_hsl_ycc(ycc, sectors_q8), y2c_5)
 
+
+def _hsl_ycc(ycc, sectors_q8):
+    import numpy as np
+    y, cb, cr = ycc
     sec = np.asarray(sectors_q8, dtype=np.float64) / 256.0
     hw_map = np.asarray(HSL_HUE_TO_HW, dtype=np.int32)
     ang = np.arctan2(cr, cb) % (2.0 * np.pi)
@@ -829,15 +881,7 @@ def _mipu_forward_hsl(rgb_lin, tones_f, cmat_6, y2c_5, sectors_q8, gamma=2.2, st
     cb2 = a * cb + b * cr
     cr2 = -b * cb + a * cr
 
-    anchors_x = np.array([0.0, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0])
-    anchors_y = np.array([y2c_5[0], y2c_5[0], y2c_5[1], y2c_5[2], y2c_5[3], y2c_5[4], y2c_5[4]])
-    scale = np.interp(np.clip(y2, 0.0, 1.0), anchors_x, anchors_y)
-    cb2 = cb2 * scale
-    cr2 = cr2 * scale
-    r2 = np.clip(y2 + 1.402 * cr2, 0.0, 1.0)
-    g2 = np.clip(y2 - 0.344136 * cb2 - 0.714136 * cr2, 0.0, 1.0)
-    b2 = np.clip(y2 + 1.772 * cb2, 0.0, 1.0)
-    return np.stack((r2, g2, b2), axis=-1)
+    return y2, cb2, cr2
 
 
 def _solve_hs01_sectors(rgb_lin, tgt, sw, p, reg_s=0.35, reg_id=0.04, reg_ef_s=0.5, reg_ef_0=0.08):
