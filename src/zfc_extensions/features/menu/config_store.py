@@ -52,9 +52,10 @@ def code(f, paths, buf_offset, lock_offset=None):
             movs r6,#0;
             loop: {c('r2', MAX_BYTES + 1)} subs r2,r2,r6; beq read_done;
             movs r0,#0; str r0,[sp,#48];
-            mov r0,sp; add r1,r5,r6; add r3,sp,#48; {n(READ)}
+            mov r7,r2; mov r0,sp; add r1,r5,r6; add r3,sp,#48; {n(READ)}
             {c('r1', SUCCESS)} cmp r0,r1; bne close_fail;
             ldr r0,[sp,#48]; cmp r0,#0; beq read_done;
+            cmp r0,r7; bhi close_fail;
             add r6,r6,r0; b loop;
             read_done: mov r0,sp; {n(CLOSE)} {c('r1', SUCCESS)} cmp r0,r1; bne fail;
             mov r0,r5; {c('r1', BUF_BYTES)} {n(CACHE_CLEAN_INVALIDATE)}
@@ -134,9 +135,14 @@ def code(f, paths, buf_offset, lock_offset=None):
             mov r0,sp; {c('r1', CREATE)} movs r2,#0; {n(OPEN)}
             {c('r1', SUCCESS)} cmp r0,r1; bne open_fail;
             opened: mov r0,r6; mov r1,r9; {n(CACHE_CLEAN)}
-            movs r0,#0; str r0,[sp,#48];
-            ldr r0,[sp,#8]; mov r1,r6; mov r2,r9; add r3,sp,#48; {n(FD_WRITE)}
-            mov r2,r0; ldr r8,[sp,#48];
+            movs r8,#0;
+            write_more: movs r0,#0; str r0,[sp,#48];
+            ldr r0,[sp,#8]; add r1,r6,r8; sub r2,r9,r8; add r3,sp,#48; {n(FD_WRITE)}
+            mov r2,r0; cmp r2,#0; bne write_close;
+            ldr r0,[sp,#48]; cmp r0,#0; beq write_close;
+            sub r1,r9,r8; cmp r0,r1; bhi write_close;
+            add r8,r8,r0; cmp r8,r9; blo write_more;
+            write_close:
             push {{r2,r7}}; mov r0,sp; adds r0,#8; {n(CLOSE)} pop {{r2,r7}};
             {c('r1', SUCCESS)} cmp r0,r1; bne fail_inval;
             cmp r2,#0; bne fail_inval; cmp r8,r9; bne fail_inval;

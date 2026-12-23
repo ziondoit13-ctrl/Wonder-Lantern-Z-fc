@@ -1,4 +1,5 @@
 """Host reader/writer for the unified Z fc camera settings file (ZFC/WL.CFG)."""
+from operator import index
 from pathlib import Path
 import struct
 
@@ -39,6 +40,16 @@ def record_checksum(tag, w0, w1, w2, w3):
     return (~(tag ^ w0 ^ w1 ^ w2 ^ w3)) & 0xFFFFFFFF
 
 
+def _uint32(value):
+    try:
+        number = index(value)
+    except TypeError:
+        raise ValueError(f'Expected an integer config field, got {value!r}') from None
+    if not 0 <= number <= 0xffffffff:
+        raise ValueError(f'Config field is outside uint32 range: {number}')
+    return number
+
+
 def pack_config(records):
     if len(records) > MAX_RECORDS:
         raise ValueError(f'Too many config records: {len(records)} > {MAX_RECORDS}')
@@ -46,8 +57,8 @@ def pack_config(records):
     for tag, words in records.items():
         if len(words) != 4:
             raise ValueError(f'Record {tag:#x} must have 4 uint32 words')
-        w0, w1, w2, w3 = (int(w) & 0xFFFFFFFF for w in words)
-        tag_u32 = int(tag) & 0xFFFFFFFF
+        w0, w1, w2, w3 = map(_uint32, words)
+        tag_u32 = _uint32(tag)
         parts.append(RECORD_STRUCT.pack(tag_u32, w0, w1, w2, w3, record_checksum(tag_u32, w0, w1, w2, w3)))
     return b''.join(parts)
 
@@ -68,5 +79,7 @@ def unpack_config(data):
         tag, w0, w1, w2, w3, chk = RECORD_STRUCT.unpack_from(data, HEADER_BYTES + idx * RECORD_BYTES)
         if chk != record_checksum(tag, w0, w1, w2, w3):
             raise ValueError(f'Checksum mismatch for tag {tag:#010x}')
+        if tag in out:
+            raise ValueError(f'Duplicate config tag {tag:#010x}')
         out[tag] = (w0, w1, w2, w3)
     return out
