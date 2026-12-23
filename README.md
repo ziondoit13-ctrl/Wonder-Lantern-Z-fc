@@ -2,6 +2,18 @@
 
 **简体中文** · [English](README.en.md)
 
+## 非官方优化分支 · zfc-perf
+
+基于 [WuYan-JH 的公开源码 94aeca2](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/tree/94aeca23110503e0b3ac9142cc0f17f89687a82f)。[审查报告与性能实测](docs/zfc-performance.md) · [构建与测试](docs/building.md) · [原始许可](licenses/Wonder-Lantern.txt)
+
+**尚未使用原厂镜像做集成测试，也未上机验证。** 此分支更新了加载器，需配套构建。下方 v2.8 下载和安装说明属于上游发布版。公开源码支持 64 MiB YF4 v1，未包含 v2.8 的 Direct-ISP、NU20、Fn 拨轮分配、机身诊断和桌面应用源码。
+
+可直接在电脑上运行转换工具。安装依赖后，单文件用 `python tools/yf4.py convert input.cube LUT01.YF4`，多文件用 `python tools/yf4.py batch --output output/ZFC/LUT a.cube b.cube`。批量输出目录需要是新目录。每个文件占 64 MiB 加 512 字节。
+
+---
+
+## 上游项目说明
+
 Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.PATCH` 加载机身扩展功能。扩展菜单位于主菜单第 8 个标签页，Z fc 电子取景器（EVF）已完成适配。
 
 **24 项核心功能：** 自定义 DISP、扩展画幅、照片斑马纹、双页 i 菜单、竖屏界面、M 档 900 秒、磨皮、柔焦、照片 LUT、胶片颗粒、日期水印、NEF 格式菜单、自定义快门声音、3D 跟踪、对焦框颜色、AF-C 跟踪器、对焦范围锁、双击 Fn 切自动 ISO、焦距显示、视频方向、视频码率与慢动作、陀螺仪电子防抖、MTP 加速、5 GHz Wi-Fi。

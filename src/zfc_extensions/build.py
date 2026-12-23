@@ -105,7 +105,7 @@ def resolve_presets(preset='full'):
 
 
 def build(source, preset='full', *, tail_base=None, card=False, resident=None, ready_banner=True,
-          menu_tab=False, resident_id=None, aspect_mask=None, aspect_native_lv=None, build_tag='zfc-v2.6'):
+          menu_tab=False, resident_id=None, aspect_mask=None, aspect_native_lv=None, build_tag='zfc-perf'):
     selected, features = resolve_presets(preset)
     plan = Plan(source, tail_base=tail_base, card=card, resident=resident)
     plan.overlay_available = bool(card and ready_banner and 'battery-percent' not in features)

@@ -2,6 +2,18 @@
 
 [简体中文](README.md) · **English**
 
+## Unofficial performance branch · zfc-perf
+
+Based on [WuYan-JH’s public source at 94aeca2](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/tree/94aeca23110503e0b3ac9142cc0f17f89687a82f). See the [audit and benchmarks in Chinese](docs/zfc-performance.md), [build notes](docs/building.md) and [license](licenses/Wonder-Lantern.txt).
+
+**Stock image integration and camera testing are pending.** This branch changes the resident loader. Build a matched pair. The v2.8 downloads and instructions below describe the upstream release. The public code implements 64 MiB YF4 v1. It lacks the v2.8 Direct-ISP, NU20, Fn dial assignment, camera diagnostics and desktop app sources.
+
+After installing the Python requirements, use `python tools/yf4.py convert input.cube LUT01.YF4` for one file or `python tools/yf4.py batch --output output/ZFC/LUT a.cube b.cube` for a new directory of verified slots. Each file uses 64 MiB plus 512 bytes.
+
+---
+
+## Upstream project notes
+
 Wonder Lantern Z fc extends the **Nikon Z fc running firmware C 1.81**. Its features load from `ZFC/WL.PATCH` on an SD card, and the extension menu appears as tab 8 in the camera menu. Z fc electronic viewfinder (EVF) support is included.
 
 **24 core features:** Custom DISP, aspect profiles, photo zebra, two-page i menu, portrait UI, M900, skin softening, soft focus, Photo LUT, film grain, date stamp, NEF format menu, custom shutter sound, 3D tracking, AF frame color, AF-C tracker, focus limit, double-Fn Auto ISO, focal length display, video orientation, video bitrate and slow motion, gyro electronic stabilization, faster MTP, 5 GHz Wi-Fi.
