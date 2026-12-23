@@ -55,8 +55,7 @@ def add(plan, count):
     x = (720 - width) // 2
     if plan.tail_base % PIXEL_ALIGN:
         raise ValueError('The tail base is not aligned for the banner pixels')
-    plan.alloc(bytes((-plan.address) % PIXEL_ALIGN))
-    pixel = plan.alloc(pixels)
+    pixel = plan.alloc(pixels, alignment=PIXEL_ALIGN)
     template = plan.alloc(descriptor(pixel, width, height, x, TOP))
     state = plan.alloc(bytes(64))
 

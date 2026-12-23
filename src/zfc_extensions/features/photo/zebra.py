@@ -1,5 +1,5 @@
 """Native highlight zebra display in Nikon Z fc C 1.81 photo live view with independent menu switch."""
-from ...assembly import assemble, constant, invoke, jump
+from ...assembly import constant, invoke, jump
 
 BINDING_ADDR = 0x115FDAEC
 BINDING_EXPECTED = (0x1099, 0, 0x115F5410, 0x115FAC7C, 0x101764E7, 0x10176633)
@@ -33,8 +33,7 @@ def add(plan):
     hooks = []
     for (address, expected, name), peaking, accept, reject in zip(
             GATES, ('r4', 'r7'), (0x101765F4, 0x10176720), (0x10176608, 0x10176734)):
-        entry = plan.address
-        code = assemble(f'''
+        entry, code = plan.assemble(f'''
             push {{r2, r12}};
             {invoke(HELPER_FN)}
             pop {{r2, r12}};
@@ -51,8 +50,7 @@ def add(plan):
             ldr.w pc, ={accept | 1};
           reject:
             ldr.w pc, ={reject | 1};
-        ''', entry, 128)
-        plan.alloc(code)
+        ''', 128)
         plan.edit(address, jump(address, entry, len(expected)), name, expected)
         hooks.append(dict(site=hex(address), entry=hex(entry | 1), size=len(code)))
     plan.features['photo_zebra'] = dict(

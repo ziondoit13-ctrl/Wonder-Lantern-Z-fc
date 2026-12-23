@@ -5,7 +5,7 @@ does, on Nikon Z fc C 1.81.
 All Z fc C 1.81 ROM/RAM addresses and property keys (movie 0x554, photo 0xC1B;
 TOUCH_FLAG 0xC18C7CB8 = 0xC18C7CA0 + 0x18) verified by Capstone disassembly.
 """
-from ...assembly import assemble, constant, invoke, jump
+from ...assembly import constant, invoke, jump
 
 ENTER_TRACKING_MODE = 0x1045219A
 AF_WORKING = 0xC237FD80        # 1 while half-pressed / AF-ON
@@ -68,10 +68,8 @@ def add(plan):
     control = plan.features['tracking3d_control']
     choice = int(control['choice'], 16)
     get = int(control['functions']['trk3d_get'], 16)
-    entry = plan.address
     skin_latch = getattr(plan, 'skin_latch', None)
-    code = assemble(cave_source(choice, get, skin_latch), entry, 384)
-    plan.alloc(code)
+    entry, code = plan.assemble(cave_source(choice, get, skin_latch), 384)
     plan.edit(SITE, jump(SITE, entry, len(STOCK)), '3D tracking: detection result writer', STOCK)
     plan.features['tracking3d'] = dict(
         revision=7, site=hex(SITE), area_mode=hex(AREA_MODE),

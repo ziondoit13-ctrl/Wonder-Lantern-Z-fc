@@ -233,14 +233,12 @@ def add(plan):
     control = plan.features['date_stamp_control']
     get = int(plan.features['menu_framework']['functions']['get'], 16)
     table = plan.alloc(host.font_table())
-    entry = plan.address
     grain = plan.features.get('film_grain')
     grain_hook = int(grain['hook'], 16) if grain and 'gate_entry' not in grain else None
     plut = plan.features.get('photo_lut')
     plut_hook = int(plut['hook'], 16) if plut and 'gate_entry' not in plut else None
     pre_hooks = tuple(getattr(plan, 'jpeg_encode_hooks', ()))
-    code = build_core(entry, table, get, control['state_offset'], grain_hook, plut_hook, pre_hooks)
-    plan.alloc(code)
+    entry, code = plan.emit(build_core, table, get, control['state_offset'], grain_hook, plut_hook, pre_hooks)
     address, expected, name = GATE
     plan.edit(address, jump(address, entry, len(expected)), name, expected)
     plan.features['date_stamp'] = dict(

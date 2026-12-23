@@ -26,7 +26,7 @@ def add(plan):
     anc = plan.profile.exports['prop.read_flag']
     getter, expected = anc.address, anc.stock
     key = plan.profile.exports['prop.extended_m_key']
-    address = plan.alloc(read_hook(plan.address, getter, key, expected))
+    address, _ = plan.emit(read_hook, getter, key, expected)
     jump = bytes.fromhex('004b1847') + struct.pack('<I', address | 1)
     plan.edit(getter, jump, 'm900: read extended M-mode 900s flag (key 0x10C1) as enabled', expected)
     plan.features['m900'] = {

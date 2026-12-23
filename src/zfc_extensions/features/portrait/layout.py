@@ -805,8 +805,7 @@ def add(plan):
         f[name] = plan.alloc(bytes(size))
     for name, kind in (('raw_rect', 'rect'), ('raw_clear', 'clear')):
         _, site, expected, replay = next(h for h in HOOKS if h[0] == kind)
-        f[name] = plan.address
-        plan.alloc(assemble(f"{replay}ldr.w pc,={(site + len(bytes.fromhex(expected))) | 1};", f[name], 32))
+        f[name], _ = plan.assemble(f"{replay}ldr.w pc,={(site + len(bytes.fromhex(expected))) | 1};", 32)
     if (control['histogram_size'] < H_PREV + 64 or im.words(HIST_DESC_TABLE + 31 * 4, 1)[0] != HIST_MASKS - 4
             or im.words(HIST_SNAPSHOT_LITERAL, 1)[0] != HIST_SNAPSHOT):
         raise ValueError('Unexpected histogram widget or state layout')
@@ -834,23 +833,17 @@ def add(plan):
         if replay is None:
             literal = im.words(((site + 6) & ~3) + 0x2A8, 1)[0]
             replay = f"push.w {{r4-r11,lr}};{c('r1', literal)}mov r4,r0;ldr r0,[r0,#4];"
-        entry = plan.address
-        code = assemble(stub(f, KINDS[name], replay, site + len(expected), skip=name == 'image3'),
-                        entry, STUB_SIZE)
-        plan.alloc(code)
+        entry, _ = plan.assemble(stub(f, KINDS[name], replay, site + len(expected), skip=name == 'image3'), STUB_SIZE)
         plan.edit(site, jump(site, entry, len(expected)), f'Portrait UI: {name} entry', expected)
         hooks.append(dict(name=name, site=hex(site), entry=hex(entry | 1), window=len(expected)))
-    entry = plan.address
-    code = assemble(f'''{call_hook(f, KINDS['text'])}{n(LOAD_MATRIX)}movs r1,#2;movw r0,#0x1122;
-        ldr.w pc,={(TEXT_CALL + len(TEXT_EXPECTED)) | 1};''', entry, STUB_SIZE)
-    plan.alloc(code)
+    entry, _ = plan.assemble(f'''{call_hook(f, KINDS['text'])}{n(LOAD_MATRIX)}movs r1,#2;movw r0,#0x1122;
+        ldr.w pc,={(TEXT_CALL + len(TEXT_EXPECTED)) | 1};''', STUB_SIZE)
     plan.edit(TEXT_CALL, jump(TEXT_CALL, entry, len(TEXT_EXPECTED)), 'Portrait UI: text matrix', TEXT_EXPECTED)
     hooks.append(dict(name='text', site=hex(TEXT_CALL), entry=hex(entry | 1), window=len(TEXT_EXPECTED)))
     if im.read(REDRAW, len(REDRAW_EXPECTED)) != REDRAW_EXPECTED or im.words(REDRAW_LITERAL, 1)[0] != REDRAW_R5:
         raise ValueError('Unexpected redraw request prologue')
     requests = control['state_offset'] + control['request_offset']
-    entry = plan.address
-    code = assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};
+    entry, _ = plan.assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};
         {n(f['get'])}cmp r0,#0;beq skip;{c('r1', control['state_offset'])}ldr r1,[r0,r1];cmp r1,#1;bne skip;
         {c('r1', requests)}add r12,r0,r1;{c('r3', REQ_MAGIC)}str r3,[r12];
         ldr r0,[sp,#28];{c('r1', PERIODIC_CALLER)}cmp r0,r1;bne keep;
@@ -862,8 +855,7 @@ def add(plan):
         ldr r0,[sp,#12];str r0,[r12,#8];ldr r0,[sp,#16];str r0,[r12,#12];
         skip:pop {{r0,r1}};msr apsr_nzcvq,r0;pop {{r0-r3,r12,lr}};
         push {{r4-r6,lr}};{c('r5', REDRAW_R5)}mov r6,r1;mov r4,r2;
-        ldr.w pc,={(REDRAW + len(REDRAW_EXPECTED)) | 1};''', entry, 192)
-    plan.alloc(code)
+        ldr.w pc,={(REDRAW + len(REDRAW_EXPECTED)) | 1};''', 192)
     plan.edit(REDRAW, jump(REDRAW, entry, len(REDRAW_EXPECTED)), 'Portrait UI: record redraw requests', REDRAW_EXPECTED)
     hooks.append(dict(name='request_trace', site=hex(REDRAW), entry=hex(entry | 1), window=len(REDRAW_EXPECTED)))
     if im.read(MARK_ALL, 4) != MARK_ALL_EXPECTED or im.read(REDRAW_NOW, len(REDRAW_NOW_EXPECTED)) != REDRAW_NOW_EXPECTED:
@@ -877,7 +869,6 @@ def add(plan):
     for number, (name, site, expected, replay) in enumerate(EVENT_HOOKS):
         expected = bytes.fromhex(expected)
         replay = replay.replace('CALL_UPD_HELPER', n(UPD_HELPER))
-        entry = plan.address
         if name == 'action':
             act = f'''
             ldr r1,[r2,#{R_MODE}];tst r1,#{MINI_MODE};bne mini_keys;tst r1,#{SLIDER_MODE};beq no_turn;
@@ -910,7 +901,7 @@ def add(plan):
             plain:'''
         else:
             act = inject = ''
-        code = assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;movs r1,#0;push {{r0,r1}};
+        entry, _ = plan.assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;movs r1,#0;push {{r0,r1}};
             {n(f['get'])}cmp r0,#0;beq skip;{c('r1', control['state_offset'])}add r2,r0,r1;ldr r1,[r2];cmp r1,#1;bne skip;
             {c('r1', control['event_offset'])}add r12,r2,r1;{c('r3', EVT_MAGIC)}str r3,[r12];
             ldr r3,[r12,#4];and r1,r3,#{EVT_CAPACITY - 1};adds r3,#1;str r3,[r12,#4];
@@ -919,16 +910,14 @@ def add(plan):
             ldr r0,[sp,#28];str r0,[r3,#4];ldr r0,[sp,#8];str r0,[r3,#8];ldr r0,[sp,#12];str r0,[r3,#12];
             {act}
             skip:pop {{r0,r1}};msr apsr_nzcvq,r0;{inject}pop {{r0-r3,r12,lr}};
-            {replay}ldr.w pc,={(site + len(expected)) | 1};''', entry, 768)
-        plan.alloc(code)
+            {replay}ldr.w pc,={(site + len(expected)) | 1};''', 768)
         plan.edit(site, jump(site, entry, len(expected)), f'Portrait UI: record UI event {name}', expected)
         hooks.append(dict(name=f'event_{name}', site=hex(site), entry=hex(entry | 1), window=len(expected)))
     if control['traversal_capacity'] != TRV_CAPACITY:
         raise ValueError('Traversal trace layout differs between the page and the hooks')
     if im.read(TRAVERSE, len(TRAVERSE_EXPECTED)) != TRAVERSE_EXPECTED:
         raise ValueError('Unexpected redraw traversal prologue')
-    entry = plan.address
-    code = assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};
+    entry, _ = plan.assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};
         {n(f['get'])}cmp r0,#0;beq skip;{c('r1', control['state_offset'])}add r2,r0,r1;ldr r1,[r2];cmp r1,#1;bne skip;
         {c('r1', control['traversal_offset'])}add r12,r2,r1;{c('r3', TRV_MAGIC)}str r3,[r12];
         ldr r3,[r12,#4];and r1,r3,#{TRV_CAPACITY - 1};adds r3,#1;str r3,[r12,#4];
@@ -937,16 +926,14 @@ def add(plan):
         {c('r0', VIEW_KIND)}ldrb r1,[r0];{c('r0', POSE_BYTE)}ldrb r0,[r0];orr r1,r1,r0,lsl #8;str r1,[r3,#12];
         skip:pop {{r0,r1}};msr apsr_nzcvq,r0;pop {{r0-r3,r12,lr}};
         push.w {{r3-r9,lr}};adds r0,#0x9c;mov r9,r1;movs r7,#0;
-        ldr.w pc,={(TRAVERSE + len(TRAVERSE_EXPECTED)) | 1};''', entry, 256)
-    plan.alloc(code)
+        ldr.w pc,={(TRAVERSE + len(TRAVERSE_EXPECTED)) | 1};''', 256)
     plan.edit(TRAVERSE, jump(TRAVERSE, entry, len(TRAVERSE_EXPECTED)), 'Portrait UI: record redraw traversals', TRAVERSE_EXPECTED)
     hooks.append(dict(name='traversal_trace', site=hex(TRAVERSE), entry=hex(entry | 1), window=len(TRAVERSE_EXPECTED)))
     if MARK_RECORDED:
         if im.read(DRAW_SITE, len(DRAW_EXPECTED)) != DRAW_EXPECTED or control['widget_capacity'] != WID_CAPACITY:
             raise ValueError('Unexpected traversal draw call')
-        entry = plan.address
         banner_record = f"mov r0,r4;mov r1,r8;{n(banner['record'])}" if banner else ''
-        code = assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};{banner_record}
+        entry, _ = plan.assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};{banner_record}
             ldr r0,[r4,#0x4c];cmp r0,#0;beq skip;{c('r0', LIVE_CONTAINER + 0x9C)}cmp r8,r0;bne skip;
             {n(f['get'])}cmp r0,#0;beq skip;{c('r1', control['state_offset'])}ldr r2,[r0,r1];cmp r2,#1;bne skip;
             {c('r1', control['state_offset'] + control['widget_offset'])}add r0,r0,r1;ldr r2,[r0];
@@ -957,8 +944,7 @@ def add(plan):
             stamp:ldr r3,[r0,#4];adds r3,#1;str r3,[r0,#4];str r3,[r1,#4];
             skip:pop {{r0,r1}};msr apsr_nzcvq,r0;pop {{r0-r3,r12,lr}};
             ldr r2,[r4,#0x4c];cbz r2,none;mov r1,r9;mov r0,r4;ldr.w pc,={DRAW_CALL | 1};
-            none:ldr.w pc,={DRAW_SKIP | 1};''', entry, 256)
-        plan.alloc(code)
+            none:ldr.w pc,={DRAW_SKIP | 1};''', 256)
         plan.edit(DRAW_SITE, jump(DRAW_SITE, entry, len(DRAW_EXPECTED)), 'Portrait UI: remember drawn live-view widgets', DRAW_EXPECTED)
         hooks.append(dict(name='draw_record', site=hex(DRAW_SITE), entry=hex(entry | 1), window=len(DRAW_EXPECTED)))
     if (im.read(NAV_MOVE, len(NAV_MOVE_EXPECTED)) != NAV_MOVE_EXPECTED
@@ -967,14 +953,13 @@ def add(plan):
             or im.read(CURSOR_SET, len(CURSOR_SET_EXPECTED)) != CURSOR_SET_EXPECTED):
         raise ValueError('Unexpected i-menu cursor functions')
     state = control['state_offset']
-    entry = plan.address
     flip = plan.features.get('imenu_page2', {}).get('functions', {}).get('imenu_flip')
     boundary = (
         f'add r6,r2,r3,lsl #2;mov r0,r6;{n(int(flip, 16) & ~1)}'
         'cmp r0,#0;mov r0,r6;beq set_cursor;str r0,[r7,#4];b handled;'
         if flip else 'b place;'
     )
-    code = assemble(f'''push {{r1-r7,lr}};mov r4,r0;cmp r4,#3;bhi stock;
+    entry, _ = plan.assemble(f'''push {{r1-r7,lr}};mov r4,r0;cmp r4,#3;bhi stock;
         {n(f['get'])}cmp r0,#0;beq stock;{c('r1', state)}add r5,r0,r1;ldr r0,[r5];cmp r0,#1;bne stock;
         ldr r6,[r5,#{R_MODE}];tst r6,#{MENU_MODE};beq stock;and r6,r6,#3;
         {c('r0', VIEW_KIND)}ldrb r0,[r0];cmp r0,#{MENU_VIEW};bne stock;
@@ -996,15 +981,12 @@ def add(plan):
         handled:movs r0,#0;pop {{r1-r7,pc}};
         stock:mov r0,r4;pop {{r1-r7,lr}};
         {c('r1', NAV_TABLE)}ldrb r2,[r1];adds r1,r1,#4;add.w r1,r1,r2,lsl #3;
-        ldr.w pc,={NAV_MOVE_RESUME | 1};''', entry, 352)
-    plan.alloc(code)
+        ldr.w pc,={NAV_MOVE_RESUME | 1};''', 352)
     plan.edit(NAV_MOVE, jump(NAV_MOVE, entry, len(NAV_MOVE_EXPECTED)), 'Portrait UI: i-menu keys follow the screen', NAV_MOVE_EXPECTED)
     hooks.append(dict(name='menu_keys', site=hex(NAV_MOVE), entry=hex(entry | 1), window=len(NAV_MOVE_EXPECTED)))
-    entry = plan.address
-    code = assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};ldr r0,[sp,#8];{n(f['portrait_touch'])}
+    entry, _ = plan.assemble(f'''push {{r0-r3,r12,lr}};mrs r0,apsr;push {{r0,r1}};ldr r0,[sp,#8];{n(f['portrait_touch'])}
         pop {{r0,r1}};msr apsr_nzcvq,r0;pop {{r0-r3,r12,lr}};
-        push.w {{r4-r9,lr}};sub sp,#0x4c;mov r6,r0;ldr.w pc,={(TOUCH + len(TOUCH_EXPECTED)) | 1};''', entry, STUB_SIZE)
-    plan.alloc(code)
+        push.w {{r4-r9,lr}};sub sp,#0x4c;mov r6,r0;ldr.w pc,={(TOUCH + len(TOUCH_EXPECTED)) | 1};''', STUB_SIZE)
     plan.edit(TOUCH, jump(TOUCH, entry, len(TOUCH_EXPECTED)), 'Portrait UI: touch follows the portrait layout', TOUCH_EXPECTED)
     hooks.append(dict(name='touch', site=hex(TOUCH), entry=hex(entry | 1), window=len(TOUCH_EXPECTED)))
     plan.features['portrait_ui'] = dict(

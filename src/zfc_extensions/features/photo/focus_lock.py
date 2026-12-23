@@ -15,8 +15,7 @@ def prepare(plan):
     code = bytes(CODE)
     if len(code) != SIZE or len(code) % 4:
         raise ValueError('Focus limit payload is truncated')
-    plan.alloc(bytes(-plan.address % 8))
-    entries = plan.alloc(code)
+    entries = plan.alloc(code, alignment=8)
     plan.focus_lock_entries = entries
     if not getattr(plan, 'card', False):
         loader = plan.alloc(bytes(64))

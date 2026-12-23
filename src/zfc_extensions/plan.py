@@ -1,4 +1,5 @@
 """Compose Z fc feature edits against stock C 1.81 EG and an aligned tail."""
+from .assembly import assemble
 from .patch import Edit, apply_patch
 from .platform.zfc_181 import BASE, CAPACITY, STOCK_SHA256, StockImage
 
@@ -29,37 +30,53 @@ class Plan:
             raise ValueError('Reclaimed ROM pools are only available in direct/resident EG builds')
         aligned_start = (start + 3) & ~3
         aligned_end = end & ~3
-        if aligned_start < BASE or aligned_end > self.stock_end or aligned_start >= aligned_end:
+        if start < BASE or end > self.stock_end or aligned_start >= aligned_end:
             raise ValueError(f'Invalid reclaimed range {start:#x}..{end:#x}')
         for pool in self.pools:
-            if not (aligned_end <= pool['start'] or aligned_start >= pool['end']):
+            if not (end <= pool['raw_start'] or start >= pool['raw_end']):
                 raise ValueError(f'Reclaimed range {name} overlaps {pool["name"]}')
         self.pools.append({'name': name, 'raw_start': start, 'raw_end': end,
                            'start': aligned_start, 'end': aligned_end, 'buf': bytearray()})
 
-    def _active_pool(self, need):
-        for pool in self.pools:
-            if len(pool['buf']) + need <= pool['end'] - pool['start']:
-                return pool
-        return None
-
     @property
     def address(self):
-        pool = self._active_pool(4096)
-        if pool is not None:
-            return pool['start'] + len(pool['buf'])
+        """The next word address for legacy tail-only users. Pool placement needs a size."""
+        if self.pools:
+            raise ValueError('Use emit() or assemble() to place code in a reclaimed pool')
         return self.tail_base + len(self.tail)
 
-    def alloc(self, data):
-        padded = bytes(data) + bytes((-len(data)) % 4)
-        pool = self._active_pool(len(padded))
-        if pool is not None:
-            address = pool['start'] + len(pool['buf'])
-            pool['buf'].extend(padded)
-            return address
-        address = self.tail_base + len(self.tail)
-        self.tail.extend(padded)
-        return address
+    def _place(self, generate, alignment):
+        """Try each pool, then the tail. Only commit padding and bytes once both fit."""
+        if alignment < 4 or alignment & (alignment - 1):
+            raise ValueError('Alignment must be a power of two of at least four bytes')
+        for pool in (*self.pools, None):
+            buf = self.tail if pool is None else pool['buf']
+            cursor = (self.tail_base if pool is None else pool['start']) + len(buf)
+            address = (cursor + alignment - 1) & -alignment
+            if pool is not None and address >= pool['end']:
+                continue
+            data = bytes(generate(address))
+            size = (len(data) + 3) & ~3
+            if pool is not None and address + size > pool['end']:
+                continue
+            if address + size > 1 << 32:
+                raise ValueError('Allocation exceeds the 32-bit address space')
+            buf.extend(bytes(address - cursor))
+            buf.extend(data)
+            buf.extend(bytes(size - len(data)))
+            return address, data
+
+    def alloc(self, data, *, alignment=4):
+        """Place fixed bytes, including any alignment gap in the same region."""
+        return self._place(lambda _: data, alignment)[0]
+
+    def emit(self, encoder, *args, **kwargs):
+        """Return (address, code). A pure encoder can be retried if a pool is too small."""
+        return self._place(lambda address: encoder(address, *args, **kwargs), 4)
+
+    def assemble(self, source, capacity):
+        """Assemble Thumb code at the address that actually receives the bytes."""
+        return self._place(lambda address: assemble(source, address, capacity), 4)
 
     def put(self, address, data):
         for pool in self.pools:
@@ -102,6 +119,9 @@ class Plan:
     def copy_table(self, address, size, patches=()):
         data = bytearray(self.image.read(address, size))
         for offset, replacement, expected in patches:
+            replacement = bytes(replacement)
+            if offset < 0 or not replacement or offset + len(replacement) > size:
+                raise ValueError(f'Table patch outside {size}-byte table at {address:#x}')
             if expected is not None and data[offset:offset + len(replacement)] != expected:
                 raise ValueError(f'Unexpected table data at {address + offset:#x}')
             data[offset:offset + len(replacement)] = replacement

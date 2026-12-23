@@ -1994,8 +1994,7 @@ def add(plan, downstream=False):
         hud_state = plan.alloc(bytes(HUD_STATE_BYTES))
         stock_snap = plan.alloc(bytes(SNAP_INSTANCES * STOCK_SNAP_BYTES))
         # 256-byte aligned shared RGBA8888 sprite buffer (576x64 bottom picker / 384x32 top HUD).
-        plan.alloc(bytes((-plan.address) % hud_art.HUD_PIXEL_ALIGN))
-        hud_pixels = plan.alloc(bytes(hud_art.PICKER_PIXEL_BYTES))
+        hud_pixels = plan.alloc(bytes(hud_art.PICKER_PIXEL_BYTES), alignment=hud_art.HUD_PIXEL_ALIGN)
     hud_desc = plan.alloc(vg_descriptor(hud_pixels, hud_art.HUD_W, hud_art.HUD_H, hud_art.HUD_X, hud_art.HUD_Y))
     picker_desc = plan.alloc(vg_descriptor(hud_pixels, hud_art.PICKER_W, hud_art.PICKER_H, hud_art.PICKER_X, hud_art.PICKER_Y))
 
@@ -2006,14 +2005,12 @@ def add(plan, downstream=False):
         photo_lut_smp.verify_stock(plan.image)
         smp_job = plan.alloc(bytes(photo_lut_smp.JOB_BYTES))
         log_append = photo_lut_log.add(plan, FS_OPEN, FS_CLOSE, CACHE_CLEAN)
-    core_addr = plan.address
-    core_code = build_core(
-        core_addr, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf,
+    core_addr, core_code = plan.emit(
+        build_core, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf,
         cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
         hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc, popup_state=popup_state,
         ram_offset=ram_offset, portrait_offset=portrait_offset, smp_job=smp_job, log_append=log_append,
     )
-    plan.alloc(core_code)
     hook_addr = core_addr + ENTRY_HOOK
     release_addr = core_addr + ENTRY_RELEASE
     scan_addr = core_addr + ENTRY_SCAN
@@ -2028,29 +2025,21 @@ def add(plan, downstream=False):
         plan.put(int(control['core_cell'], 16), struct.pack('<I', core_addr))
 
     # Install 60fps MIPU Live View / Video preview hook at 0x100C9092 (Still Capture untouched).
-    mipu_addr = plan.address
     mipu_src = _mipu_hook_asm(get, control['state_offset'], mipu_buf, stock_snap, popup_tick=core_addr + ENTRY_POPUP_TICK)
     if ram_offset is not None:
         mipu_src = ramify(mipu_src, ram_offset)
-    mipu_code = assemble(mipu_src, mipu_addr, MIPU_HOOK_BYTES)
-    plan.alloc(mipu_code)
+    mipu_addr, _ = plan.assemble(mipu_src, MIPU_HOOK_BYTES)
     plan.edit(MIPU_APPLY, jump(MIPU_APPLY, mipu_addr, len(MIPU_APPLY_EXPECTED)),
               'Photo LUT: 60fps MIPU hardware Live View preview', MIPU_APPLY_EXPECTED)
     # Register flicker-free OpenVG HUD draw callback for ready_banner's 0x103BC608 hook.
     plan.overlay_draw_extras = list(getattr(plan, 'overlay_draw_extras', ())) + [tick_addr]
 
     # Install automatic release gate at 0x100CC3D2 (is_pool_empty) and 0x100CC3EC (teardown).
-    emp_addr = plan.address
-    emp_code = assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), emp_addr,
-                        TEARDOWN_GATE_BYTES)
-    plan.alloc(emp_code)
+    emp_addr, _ = plan.assemble(_is_empty_gate_asm(get, control['state_offset'], release_addr), TEARDOWN_GATE_BYTES)
     plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
               'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
 
-    td_addr = plan.address
-    td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), td_addr,
-                       TEARDOWN_GATE_BYTES)
-    plan.alloc(td_code)
+    td_addr, _ = plan.assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), TEARDOWN_GATE_BYTES)
     plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
               'Photo LUT: release 64 MiB pool lease before mode-switch teardown', POOL_TEARDOWN_EXPECTED)
 
@@ -2088,9 +2077,7 @@ def add(plan, downstream=False):
     if log_append:
         info['log_append'] = hex(log_append | 1)
     if not downstream:
-        gate_addr = plan.address
-        gate_code = assemble(_gate_asm(plan.jpeg_encode_hooks), gate_addr, GATE_BYTES)
-        plan.alloc(gate_code)
+        gate_addr, _ = plan.assemble(_gate_asm(plan.jpeg_encode_hooks), GATE_BYTES)
         address, expected, _ = date_stamp.GATE
         plan.edit(address, jump(address, gate_addr, len(expected)),
                   'Photo LUT gate at the stock JPEG encode gateway', expected)

@@ -1,7 +1,7 @@
 """Histogram + horizon + full-information DISP page (liveview-dual) on Nikon Z fc C 1.81."""
 import struct
 
-from ...assembly import assemble, constant, jump
+from ...assembly import constant, jump
 from . import full_info
 
 GATE = 0x10447F4C
@@ -47,9 +47,7 @@ def add(plan):
         (GATE, GATE_EXPECTED, True, GATE_YES, GATE_NO, ''),
         (WIDGET_GATE, WIDGET_EXPECTED, False, WIDGET_YES, WIDGET_NO, 'movs r0, #0xc;'),
     ):
-        entry = plan.address
-        code = assemble(_gate_source(prologue, yes, no, extra_yes), entry, 96)
-        plan.alloc(code)
+        entry, code = plan.assemble(_gate_source(prologue, yes, no, extra_yes), 96)
         plan.edit(site, jump(site, entry, len(expected)), 'Histogram DISP gate', expected)
         hooks.append(dict(site=hex(site), entry=hex(entry | 1), size=len(code),
                           resume_accept=hex(yes), resume_reject=hex(no)))

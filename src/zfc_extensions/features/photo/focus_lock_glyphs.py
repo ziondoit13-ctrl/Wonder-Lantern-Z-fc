@@ -96,7 +96,5 @@ def place(plan):
     table = []
     for w, dark, white in glyphs(plan.image):
         runs = b''.join(struct.pack('<BBBB', x, y, n, h) for x, y, n, h in dark + white)
-        plan.alloc(bytes(-plan.address % 4))
         table.append(struct.pack('<IHHHH', plan.alloc(runs), len(white), len(dark), w, 0))
-    plan.alloc(bytes(-plan.address % 4))
     return plan.alloc(b''.join(table))

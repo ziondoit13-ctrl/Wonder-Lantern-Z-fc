@@ -97,7 +97,6 @@ def add(plan):
     ):
         if im.read(site, len(expected)) != expected:
             raise ValueError(f'Unexpected Z fc histogram gate at {site:#x}')
-        entry = plan.address
         if prologue:
             src = f'''
                 push {{r4, lr}};
@@ -122,8 +121,7 @@ def add(plan):
                 {extra_yes}
                 ldr.w pc, ={yes | 1};
             '''
-        code = assemble(src, entry, 96)
-        plan.alloc(code + bytes((-len(code)) % 4))
+        entry, code = plan.assemble(src, 96)
         plan.edit(site, jump(site, entry, len(expected)), 'Custom DISP: histogram gate', expected)
         gate_hooks.append(dict(site=hex(site), entry=hex(entry | 1), size=len(code),
                                resume_accept=hex(yes), resume_reject=hex(no)))
@@ -175,7 +173,6 @@ def add(plan):
             else:
                 raise ValueError(f'Unsupported dest register {dest} at {site:#x}')
 
-        entry = plan.address
         source = f'''
             {prefix};
             {load_bytes}
@@ -183,8 +180,7 @@ def add(plan):
             {replay};
             ldr.w pc, ={site + len(expected) | 1};
         '''
-        code = assemble(source, entry, 160)
-        plan.alloc(code + bytes((-len(code)) % 4))
+        entry, code = plan.assemble(source, 160)
         plan.edit(site, jump(site, entry, len(expected)), 'Custom DISP: display reader', expected)
         disp_hooks.append(dict(site=hex(site), entry=hex(entry | 1), size=len(code),
                                dest=dest, mode=mode, classifier=classifier))

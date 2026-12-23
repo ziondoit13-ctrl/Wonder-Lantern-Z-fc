@@ -28,7 +28,7 @@ def add(plan):
     acquire = ex['mtp.record_acquire'] & ~1
     release = ex['mtp.record_release'] & ~1
     count_only = ex['mtp.count_only']
-    address = plan.alloc(wrapper(plan.address, builder, expected, handle_to_file, acquire, release, count_only))
+    address, _ = plan.emit(wrapper, builder, expected, handle_to_file, acquire, release, count_only)
     plan.edit(builder, jump(builder, address, len(expected)),
               'mtp-fast: hold file record across MTP object property list', expected)
     plan.features['mtp_fast'] = {

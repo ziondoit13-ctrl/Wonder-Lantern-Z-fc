@@ -779,8 +779,7 @@ def add(plan):
         from ..card.ready_banner import PIXEL_ALIGN, descriptor as vg_descriptor
         badge_descriptors = []
         for page in (1, 2):
-            plan.alloc(bytes((-plan.address) % PIXEL_ALIGN))
-            pixels = plan.alloc(badge_pixels(im, page))
+            pixels = plan.alloc(badge_pixels(im, page), alignment=PIXEL_ALIGN)
             badge_descriptors.append(plan.alloc(vg_descriptor(pixels, BADGE_W, BADGE_H, BADGE_X, BADGE_Y)))
         portrait_ctrl = plan.features.get('portrait_ui_control')
         if portrait_ctrl:

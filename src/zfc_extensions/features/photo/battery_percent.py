@@ -143,9 +143,7 @@ def add(plan):
     glyphs = plan.alloc(struct.pack('<11H', *GLYPHS))
     run_table = plan.alloc(runs())
     curve = plan.alloc(b''.join(struct.pack('<2H', mv, pct) for mv, pct in CURVE))
-    entry = plan.address
-    body = code(entry, glyphs, run_table, curve, image_fn, rect_fn)
-    plan.alloc(body)
+    entry, body = plan.emit(code, glyphs, run_table, curve, image_fn, rect_fn)
     plan.edit(site, jump(site, entry, len(expected)), 'battery-percent: draw battery % icon', expected)
     plan.features['battery_percent'] = dict(
         site=hex(site), entry=hex(entry | 1), size=len(body),

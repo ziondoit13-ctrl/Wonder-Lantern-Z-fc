@@ -1,5 +1,5 @@
 """Sixth DISP page (top info + histogram + virtual horizon) on Nikon Z fc C 1.81."""
-from ...assembly import assemble, jump
+from ...assembly import jump
 from .full_info_windows import PREFIXES, WINDOWS
 
 FULL_INFO_DISP = 5
@@ -14,9 +14,7 @@ def add(plan):
     hooks = []
 
     def hook(site, expected, source, name):
-        entry = plan.address
-        code = assemble(source, entry, 256)
-        plan.alloc(code)
+        entry, code = plan.assemble(source, 256)
         plan.edit(site, jump(site, entry, len(expected)), name, expected)
         hooks.append(dict(site=hex(site), entry=hex(entry | 1), size=len(code),
                           resume=hex(site + len(expected)), name=name))

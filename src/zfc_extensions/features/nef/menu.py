@@ -1,5 +1,5 @@
 """Dynamic NEF compression hooks driven by Z fc extension menu (struct offsets +0x224 / +0x252)."""
-from ...assembly import assemble, constant, invoke, jump
+from ...assembly import constant, invoke, jump
 
 MODE_UNCOMPRESSED = 0
 MODE_COMPRESSED = 2
@@ -60,9 +60,7 @@ def add(plan):
     get = int(plan.features['menu_framework']['functions']['get'], 16)
     hooks = []
     for site in SITES:
-        entry = plan.address
-        code = assemble(cave_source(site, get, control['state_offset']), entry, 192)
-        plan.alloc(code)
+        entry, code = plan.assemble(cave_source(site, get, control['state_offset']), 192)
         plan.edit(site['address'], jump(site['address'], entry, len(site['expected'])),
                   site['name'], site['expected'])
         hooks.append(dict(site=hex(site['address']), kind=site['kind'], entry=hex(entry | 1), size=len(code)))

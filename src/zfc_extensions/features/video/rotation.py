@@ -69,8 +69,8 @@ def add(plan):
     matrices = plan.alloc(b''.join(POSE_MATRICES))
     cfg_resume = cfg_anc.address + len(cfg_anc.stock)
     copy_resume = copy_anc.address + len(copy_anc.stock)
-    configure = plan.alloc(configure_wrapper(plan.address, matrices, get_orient, memcpy_arm, cfg_resume, cfg_err))
-    copier = plan.alloc(copy_wrapper(plan.address, matrix_addr, memcpy_arm, copy_resume))
+    configure, _ = plan.emit(configure_wrapper, matrices, get_orient, memcpy_arm, cfg_resume, cfg_err)
+    copier, _ = plan.emit(copy_wrapper, matrix_addr, memcpy_arm, copy_resume)
     plan.edit(cfg_anc.address, jump(cfg_anc.address, configure, len(cfg_anc.stock)),
               'video-rot: latch movie orientation on mux configure', cfg_anc.stock)
     plan.edit(copy_anc.address, jump(copy_anc.address, copier, len(copy_anc.stock)),

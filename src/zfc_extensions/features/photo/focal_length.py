@@ -42,9 +42,7 @@ def add(plan):
     table = ex['lv.widget_table']
     resume = ex['lv.focal_resume']
     zero_exit = ex['lv.focal_zero']
-    entry = plan.address
-    body = code(entry, table, gate, resume, zero_exit)
-    plan.alloc(body)
+    entry, body = plan.emit(code, table, gate, resume, zero_exit)
     plan.edit(site, jump(site, entry, len(expected)),
               'focal-length: enable CPU lens focal length display', expected)
     plan.features['focal_length'] = dict(

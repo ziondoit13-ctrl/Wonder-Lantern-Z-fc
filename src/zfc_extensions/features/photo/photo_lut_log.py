@@ -1,6 +1,6 @@
 """Append a capture timing record after the measured LUT and popup work."""
 
-from ...assembly import assemble, constant as c, invoke as n
+from ...assembly import constant as c, invoke as n
 
 APPEND = 9
 WRITE_MODE = 0x20
@@ -15,7 +15,6 @@ def add(plan, fs_open, fs_close, cache_clean):
     path = plan.alloc(b'A:\\ZFC\\WL.LOG\0')
     fmt = plan.alloc(b'LUT N=% CORE=% LUT_MS=% LOAD_MS=% POP_MS=% RC=%\r\n\0')
     write = plan.profile.natives['fd_write']
-    entry = plan.address
     code = f'''
         push {{r4-r11,lr}}; sub sp,#220;
         str r0,[sp]; str r2,[sp,#20];
@@ -59,5 +58,5 @@ def add(plan, fs_open, fs_close, cache_clean):
         cmp r2,#0; bne reverse;
         add sp,#16; pop {{r4,pc}};
     '''
-    plan.alloc(assemble(code, entry, 768))
+    entry, _ = plan.assemble(code, 768)
     return entry
