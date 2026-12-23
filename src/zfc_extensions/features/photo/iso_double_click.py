@@ -22,7 +22,7 @@ BTN_MASK = 0x00004000
 DOWN, CHANGED = 0x04, 0x0C
 DIALS = (0x54, 0x58, 0x5C, 0x60)
 LAST_DOWN = 28
-TAP_MS, PAIR_MS = 300, 1000
+TAP_MS, PAIR_MS = 300, 500
 MS_CLOCK = 0xC18EBB60
 UI_SERVICE_PHASE = 0xC18233E4
 CREATE_AFTER_MS = 3000
@@ -35,6 +35,11 @@ PHOTO_AUTO_ISO, MOVIE_AUTO_ISO = 0x40C, 0xB0A
 
 
 def gesture_source(get, choice):
+    """Phase 1 waits for another press. Phase 2 commits only on a short release.
+
+    Timings are unsigned differences between clock samples, including timer wrap.
+    Any dial movement, other button or departure from the shooting UI cancels.
+    """
     return f'''
         push {{r4-r8, lr}}; mov r4, r0;
         ldr r0, [r4]; cmp r0, #1; beq done;
@@ -44,30 +49,33 @@ def gesture_source(get, choice):
         {n(choice)} {n(get)} cmp r0, #0; beq done;
         have: mov r5, r0;
         ldr r0, [r5]; cmp r0, #0; bne done;
-        {c('r0', MS_CLOCK)} ldr r6, [r0];
         ldr r7, [r4, #{DOWN}]; and r7, r7, #{BTN_MASK};
         ldr r8, [r5, #{LAST_DOWN}]; str r7, [r5, #{LAST_DOWN}];
+        ldr r0, [r5, #{PHASE}]; orrs r0, r7; orrs r0, r8; beq done;
+        {c('r0', MS_CLOCK)} ldr r6, [r0];
+        {c('r0', UI_STATE)} ldrb r0, [r0]; cmp r0, #0; bne cancel;
         ldr r0, [r4, #{DIALS[0]}]; ldr r1, [r4, #{DIALS[1]}]; orrs r0, r1;
         ldr r1, [r4, #{DIALS[2]}]; orrs r0, r1; ldr r1, [r4, #{DIALS[3]}]; orrs r0, r1;
         ldr r1, [r4, #{CHANGED}]; bic r2, r1, #{BTN_MASK}; orrs r0, r2;
         bne cancel;
         cmp r7, #0; beq up;
-        cmp r8, #0; beq press; tst r1, #{BTN_MASK}; beq done;
-        press: ldr r0, [r5, #{PHASE}]; cmp r0, #1; bne first;
+        cmp r8, #0; bne done;
+        ldr r0, [r5, #{PHASE}]; cmp r0, #1; bne first;
         ldr r0, [r5, #{PRESS_MS}]; subs r0, r6, r0; cmp r0, #{PAIR_MS}; bhi first;
+        movs r0, #2; b remember;
+        first: movs r0, #1;
+        remember: str r0, [r5, #{PHASE}]; str r6, [r5, #{PRESS_MS}]; b done;
+        up: cmp r8, #0; beq done;
+        str r6, [r5, #{RELEASE_MS}];
+        ldr r0, [r5, #{PRESS_MS}]; subs r0, r6, r0; cmp r0, #{TAP_MS}; bhi cancel;
+        ldr r0, [r5, #{PHASE}]; cmp r0, #2; bne done;
         movs r0, #0; str r0, [r5, #{PHASE}];
-        {c('r0', UI_STATE)} ldrb r0, [r0]; cmp r0, #0; bne done;
         {c('r0', SHOOT_STATE)} ldrb r0, [r0, #0x40]; movw r7, #{MOVIE_AUTO_ISO}; cmp r0, #0; bne flip;
         movs r0, #{AUTO_ISO_ITEM}; movs r1, #0; {n(LOCKED)} cmp r0, #0; bne done;
         movw r7, #{PHOTO_AUTO_ISO};
-        flip: mov r0, r7; {n(GET)} movs r1, #0; cmp r0, #1; beq write; movs r1, #1;
+        flip: mov r0, r7; {n(GET)} movs r1, #0; cmp r0, #1; bhi done; beq write; movs r1, #1;
         write:
         mov r0, r7; {n(SET)} b done;
-        first: movs r0, #1; str r0, [r5, #{PHASE}]; str r6, [r5, #{PRESS_MS}]; b done;
-        up: cmp r8, #0; beq done;
-        str r6, [r5, #{RELEASE_MS}];
-        ldr r0, [r5, #{PHASE}]; cmp r0, #1; bne done;
-        ldr r0, [r5, #{PRESS_MS}]; subs r0, r6, r0; cmp r0, #{TAP_MS}; bls done;
         cancel: movs r0, #0; str r0, [r5, #{PHASE}];
         done: pop {{r4-r8, pc}};
     '''
