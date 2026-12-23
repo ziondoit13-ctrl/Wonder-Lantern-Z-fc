@@ -29,7 +29,7 @@ class CapturePool(unittest.TestCase):
             'resumed:pop {r4-r6,pc};'
         )
         cls.capture = assemble(
-            'b.w photo_lut_hook;b.w plut_release_pool;'
+            'b.w photo_lut_hook;b.w plut_release_pool;b.w plut_popup_tick;'
             + arm._hook_asm(GET, 0, parallel=True, log_append=LOG)
             + arm._pool_and_load_asm(MIPU)
             + arm._popup_asm(POPUP, POPUP + 256)
@@ -132,6 +132,36 @@ class CapturePool(unittest.TestCase):
                                  + [('kernel', 301), ('clean', Y), ('clean', UV),
                                     ('free', WRAPPER, POOL), ('log', count, arm.R_OK)])
                 self.assert_released()
+
+    def test_eye_leaves_and_returns_inside_capture_without_late_popup_or_lost_release(self):
+        # Yield during a hot transform or a failed slot open, with a pool query
+        # on either side of the switch. Visit the real progress callback on
+        # each output, without stubbing a successful display operation.
+        t = self.t
+        switch = CODE + 0x3200
+        tick = CODE + 8
+        outputs = ((4, 2), (1, 2), (1, 1), (4, 1), (4, 2))
+        source = 'push {r4,lr};'
+        for backend, active in outputs:
+            source += (c('r0', mask.PHOTO_BACKEND) + f'movs r1,#{backend};strb r1,[r0];'
+                       + c('r0', mask.SNAPSHOT) + f'movs r1,#{active};str r1,[r0];' + n(tick))
+        t.uc.mem_write(switch, assemble(source + 'pop {r4,pc};', switch, 512))
+        t.put(arm.VG_TARGET, arm.VG_OSD_TARGET)
+        t.put(mask.PHOTO_BACKEND, 4)
+        t.put(mask.SNAPSHOT, 2)
+        for address in (arm.VG_GETI, arm.VG_SETI, arm.VG_IMAGE, arm.VG_RECT, arm.VG_MEMCPY):
+            t.stub(address, lambda *args: self.fail('unexpected display operation for EVF capture'))
+        for slot, expected in ((1, arm.R_OK), (2, arm.R_FS_OPEN)):
+            for first, second in ((EMPTY, switch), (switch, TEARDOWN)):
+                with self.subTest(slot=slot, first=first):
+                    self.events.clear()
+                    self.lease(slot)
+                    self.frame(first, second)
+                    self.assertEqual(self.events[-1][2], expected)
+                    self.assertEqual(self.events.count(('free', WRAPPER, POOL)), 1)
+                    self.assertEqual(('kernel', 0) in self.events, expected == arm.R_OK)
+                    self.assertEqual((t.word(mask.PHOTO_BACKEND), t.word(mask.SNAPSHOT)), (4, 2))
+                    self.assert_released()
 
     def test_unrelated_pool_keeps_hot_table_and_evf_suppresses_progress(self):
         self.t.put(mask.PHOTO_BACKEND, 4)

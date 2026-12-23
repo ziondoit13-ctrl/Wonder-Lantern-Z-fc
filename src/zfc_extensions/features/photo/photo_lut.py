@@ -342,15 +342,15 @@ def _popup_asm(popup_state, popup_desc):
             str r5,[r4,#4]; cmp r6,#0; beq pt_out;
             @ Portrait UI transforms the same centred image and rectangle together.
             movw r0,#{VG_BLEND}; {n(VG_GETI)} mov r6,r0;
+            @ The query can yield. Do not push an old blend mode onto a new view.
+            bl pt_same_box; cmp r0,#0; beq pt_away;
             movw r0,#{VG_BLEND}; movw r1,#{VG_BLEND_SRC}; {n(VG_SETI)}
             movw r0,#{popup_art.POS_X}; str r0,[sp];
             movw r0,#{480 - popup_art.POS_Y - popup_art.HEIGHT}; str r0,[sp,#4];
             movw r0,#{popup_art.WIDTH}; str r0,[sp,#8];
             movw r0,#{popup_art.HEIGHT}; str r0,[sp,#12];
             movs r0,#0; str r0,[sp,#16]; str r0,[sp,#20]; str r0,[sp,#24];
-            bl pt_lcd; cmp r0,#0; beq pt_restore;
-            {c("r0", VG_TARGET)} ldrb r0,[r0]; cmp r0,#{VG_OSD_TARGET}; bne pt_restore;
-            ldr r0,[r4]; cmp r0,r5; bne pt_restore;
+            bl pt_same_box; cmp r0,#0; beq pt_restore;
             mov r0,sp; {n(VG_RECT)}
         pt_restore:
             movw r0,#{VG_BLEND}; mov r1,r6; {n(VG_SETI)}
@@ -360,6 +360,9 @@ def _popup_asm(popup_state, popup_desc):
         pt_out:
             add sp,#96; pop {{r4-r8,pc}};
 
+        pt_same_box:
+            {c("r0", VG_TARGET)} ldrb r0,[r0]; cmp r0,#{VG_OSD_TARGET}; bne pt_no;
+            ldr r0,[r4]; cmp r0,r5; bne pt_no;
         pt_lcd:
             {c("r0", VG_UI_PHASE)} ldrb r0,[r0]; subs r0,#1; cmp r0,#1; bhi pt_no;
             {c("r0", VG_VIEW_KIND)} ldrb r0,[r0]; cmp r0,#0; bne pt_no;

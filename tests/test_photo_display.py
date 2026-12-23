@@ -40,7 +40,8 @@ class CaptureDisplay(unittest.TestCase):
         self.display(1, 1)
         self.calls = []
         self.blend = BLEND_INITIAL
-        self.on_copy = self.on_blend = None
+        self.blend_writes = []
+        self.on_copy = self.on_get = self.on_blend = None
         t.stub(arm.VG_MEMCPY, self.copy)
         t.stub(arm.VG_IMAGE, self.draw)
         t.stub(arm.VG_GETI, self.get_blend)
@@ -68,10 +69,13 @@ class CaptureDisplay(unittest.TestCase):
 
     def get_blend(self, prop, *_):
         self.assertEqual(prop, arm.VG_BLEND)
+        if self.on_get:
+            self.on_get()
         return self.blend
 
     def set_blend(self, prop, mode, *_):
         self.assertEqual(prop, arm.VG_BLEND)
+        self.blend_writes.append(mode)
         self.blend = mode
         if self.on_blend and mode == arm.VG_BLEND_SRC:
             self.on_blend()
@@ -113,6 +117,63 @@ class CaptureDisplay(unittest.TestCase):
                 self.t.run(arm.POP_DONE)
                 self.tick(1400)
                 self.assertEqual(self.calls, [])
+
+    def test_auto_switch_during_evf_capture_and_return_to_viewfinder(self):
+        # The display selector and the active flags can settle in either order.
+        # Try every completion point, also when no stable LCD frame is delivered.
+        evf, lcd = (4, 2), (1, 1)
+        traces = (
+            (evf, (1, 2), lcd, (4, 1), evf),
+            (evf, (4, 1), lcd, (1, 2), evf),
+            (evf, (4, 3), (1, 3), lcd, (1, 0), (0, 0), evf),
+            (evf, (0, 2), (0, 0), (1, 0), (4, 0), evf),
+            (evf, evf, evf),
+        )
+        for trace in traces:
+            for completion in range(len(trace)):
+                with self.subTest(trace=trace, completion=completion):
+                    self.display(*evf)
+                    self.t.run(arm.POP_START)
+                    for step, output in enumerate(trace):
+                        self.display(*output)
+                        if step == completion:
+                            self.t.run(arm.POP_DONE)
+                        self.tick(1000 + 250 * step)
+                        self.assertEqual((self.t.word(mask.PHOTO_BACKEND), self.t.word(mask.SNAPSHOT)), output)
+                    self.display(*lcd)
+                    self.tick(4000)
+                    self.assertEqual(self.calls, [])
+                    self.assertEqual(self.blend_writes, [])
+                    self.assertEqual(self.t.word(STATE + 8), 0)
+        # A fresh, genuinely LCD-only shot must still get its normal dialog.
+        self.t.run(arm.POP_START)
+        self.tick(4100)
+        self.t.run(arm.POP_DONE)
+        self.tick(4400)
+        self.assertEqual(self.calls, ['draw', 'erase'])
+
+    def test_switch_during_blend_query_never_changes_the_new_targets_blend(self):
+        # The eye can return after an LCD draw, before the graphics service
+        # returns the blend mode. Never apply that old mode to the next view.
+        for addr, value in ((mask.PHOTO_BACKEND, 4), (mask.SNAPSHOT, 3),
+                            (arm.VG_TARGET, 1), (arm.VG_VIEW_KIND, 3),
+                            (arm.VG_BUSY0, 1), (arm.VG_UI_PHASE, 0), (STATE, 321)):
+            with self.subTest(addr=hex(addr), value=value):
+                self.calls.clear()
+                self.blend_writes.clear()
+                self.t.put(arm.MS_CLOCK, 1000)
+                self.t.run(arm.POP_START)
+                self.tick(1000)
+                self.t.run(arm.POP_DONE)
+                before = self.t.word(addr)
+                self.on_get = lambda: self.t.put(addr, value)
+                self.tick(1400)
+                self.on_get = None
+                self.t.put(addr, before)
+                self.tick(1800)
+                self.assertEqual(self.calls, ['draw'])
+                self.assertEqual(self.blend_writes, [])
+                self.assertEqual(self.t.word(STATE + 8), 0)
 
     def test_no_late_popup_after_a_shot_in_an_ineligible_view(self):
         for addr, value in ((arm.VG_UI_PHASE, 0), (arm.VG_UI_PHASE, 3), (arm.VG_VIEW_KIND, 3),
