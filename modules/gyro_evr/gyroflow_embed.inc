@@ -1,5 +1,5 @@
 /* Gyroflow IMU metadata recorder and MOV/MP4 track embedder (included by
- * modules/gyro_evr/gyro_evr.c under EVR_PRODUCT). Shares the ICM-42605 backend,
+ * gyro_evr.c under EVR_PRODUCT and by imu_embedding.c). Shares the ICM-42605 backend,
  * FIFO drain, bias calibration and WL-GYROZ.CFG with the gyro e-VR stabilizer.
  */
 /* ---- shared: movie writer poll, the clip's gyro track, logging tick ------------- */
@@ -1526,6 +1526,7 @@ static void log_sample(uint64_t t, const int16_t g[3])
     }
 }
 
+#ifdef EVR_PRODUCT
 /* Is the gyro still set up as we left it? Something else in the camera may write
  * the ICM-42605. Compared: gyro power bits, GYRO_CONFIG0, FIFO_CONFIG, FIFO_CONFIG1;
  * the accelerometer bits stay stock's. A change is logged and the set-up redone. */
@@ -1584,3 +1585,4 @@ static void gf_poll(uint64_t now)
     }
     log_poll(now);
 }
+#endif /* EVR_PRODUCT */
