@@ -4,7 +4,7 @@
 
 ## 非官方优化分支 · zfc-perf
 
-基于 [WuYan-JH 的公开源码 94aeca2](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/tree/94aeca23110503e0b3ac9142cc0f17f89687a82f)。[审查报告与性能实测](docs/zfc-performance.md) · [构建与测试](docs/building.md) · [原始许可](licenses/Wonder-Lantern.txt)
+基于 [WuYan-JH 的公开源码 94aeca2](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/tree/94aeca23110503e0b3ac9142cc0f17f89687a82f)。[EVF 离眼黑屏排查与测试记录](docs/evf-black-screen.md) · [审查报告与性能实测](docs/zfc-performance.md) · [构建与测试](docs/building.md) · [原始许可](licenses/Wonder-Lantern.txt)
 
 **尚未使用原厂镜像做集成测试，也未上机验证。** 此分支更新了加载器，需配套构建。下方 v2.8 下载和安装说明属于上游发布版。公开源码支持 64 MiB YF4 v1，未包含 v2.8 的 Direct-ISP、NU20、Fn 拨轮分配、机身诊断和桌面应用源码。
 

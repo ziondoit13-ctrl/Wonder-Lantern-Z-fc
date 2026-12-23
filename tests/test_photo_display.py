@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from thumb_fixture import CODE, DATA, Thumb
-from zfc_extensions.assembly import assemble
+from zfc_extensions.assembly import assemble, constant
 from zfc_extensions.features.aspect import mask
 from zfc_extensions.features.card.ready_banner import descriptor
 from zfc_extensions.features.photo import font_raster, photo_lut as arm, photo_lut_popup as art
@@ -199,6 +199,30 @@ class CaptureDisplay(unittest.TestCase):
         self.tick(now + arm.POPUP_WORK_TIMEOUT_MS)
         self.tick(now + arm.POPUP_WORK_TIMEOUT_MS + 1000)
         self.assertEqual(self.calls, ['draw', 'erase'])
+
+    def test_live_view_and_still_callers_run_without_access_to_display_state(self):
+        # Model every live-view caller and an ordinary still caller. The only
+        # available memory is code, the test buffers and two service stubs.
+        get, entry = 0x10010000, CODE + 0x2000
+        handle, params, preview, snap = DATA, DATA + 256, DATA + 1024, DATA + 4096
+        t = Thumb(arm._mipu_hook_asm(get, 0, preview, snap), arm.MIPU_HOOK_BYTES)
+        t.uc.mem_unmap(0xc1800000, 0x900000)
+        t.stub(get, lambda *_: DATA + 0x8000)
+        # The return address selects a MIPU instance. Each synthetic site
+        # returns to the harness after the extension's regular epilogue.
+        caller = 'push {r4,lr};mov lr,r2;' + constant('r12', CODE | 1) + 'bx r12;'
+        t.uc.mem_write(entry, assemble(caller, entry, 32))
+        resume = arm.MIPU_APPLY_RESUME
+        t.uc.mem_write(resume, assemble('movs r0,#0;pop.w {r4-r8,pc};', resume, 16))
+        for site in (*arm.MIPU_LV_RETURN_SITES, arm.SITE_MAIN):
+            addr = site & ~1
+            t.uc.mem_write(addr, assemble('pop {r4,pc};', addr, 4))
+            for instance in (0, 1):
+                t.put(handle + 4, instance)
+                self.assertEqual(t.run(handle, params, site, entry=entry, limit=500), 0)
+        for instance in (0, 1):
+            self.assertEqual(t.word(snap + instance * arm.STOCK_SNAP_BYTES + arm.SNAP_DIAG),
+                             len(arm.MIPU_LV_RETURN_SITES))
 
     def test_build_without_graphics_callback_needs_no_display_state(self):
         t = Thumb('b.w plut_capture_event;b.w plut_popup_tick;' + arm._popup_asm(0, 0))
