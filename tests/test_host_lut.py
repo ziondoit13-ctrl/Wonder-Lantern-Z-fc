@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from zfc_extensions.host import lut, photo_lut as p
-from yf4 import verify
+from yf4 import build_slots, verify
 
 
 def reference_pixel(grid, y, cb, cr):
@@ -174,6 +174,39 @@ class PreviewFitting(unittest.TestCase):
             matrix, rhs = solve.call_args_list[0].args
             np.testing.assert_allclose(matrix, jtj + 1e-3*np.diag(np.diag(jtj) + 1e-9), rtol=1e-11, atol=1e-11)
             np.testing.assert_allclose(rhs, -jtr, rtol=1e-11, atol=1e-11)
+
+
+class SlotBatch(unittest.TestCase):
+    def test_parallel_order_hashes_and_slot_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, output = Path(tmp, 'first.cube'), Path(tmp, 'second.cube'), Path(tmp, 'ZFC/LUT')
+            for path, value in ((a, '0 0 0'), (b, '1 1 1')):
+                path.write_text('LUT_3D_SIZE 2\n' + (value + '\n')*8)
+            for start, workers in ((0, 1), (16, 1), (1, 0)):
+                with self.assertRaises(ValueError):
+                    build_slots([a, b], output, start, workers)
+            self.assertFalse(output.exists())
+            results = build_slots([a, b], output, first_slot=15, jobs=2)
+            self.assertEqual([x[:2] for x in results], [(a, output/'LUT15.YF4'), (b, output/'LUT16.YF4')])
+            self.assertNotEqual(results[0][2], results[1][2])
+            for src, dst, digest in results:
+                self.assertEqual(verify(dst), digest)
+                with dst.open('rb') as f:
+                    self.assertEqual(f.read(80)[48:].rstrip(b'\0').decode(), src.stem)
+            with self.assertRaises(FileExistsError):
+                build_slots([b], output)
+            self.assertEqual(sorted(output.iterdir()), [x[1] for x in results])
+
+    def test_late_failure_never_publishes_partial_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, output = Path(tmp, 'valid.cube'), Path(tmp, 'bad.cube'), Path(tmp, 'LUT')
+            a.write_text('LUT_3D_SIZE 2\n' + '0 0 0\n'*8)
+            b.write_text('LUT_3D_SIZE 17\n0 0 0\n')
+            with self.assertRaises(FileNotFoundError):
+                build_slots([a, Path(tmp, 'missing')], output)
+            with self.assertRaises(ValueError):
+                build_slots([a, b], output, jobs=1)
+            self.assertEqual(set(Path(tmp).iterdir()), {a, b})
 
 
 class CubeFiles(unittest.TestCase):

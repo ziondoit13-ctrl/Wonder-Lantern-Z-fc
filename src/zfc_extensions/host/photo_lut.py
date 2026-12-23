@@ -498,8 +498,8 @@ def build_yf4_from_cube_text(cube_text, out_path, title=None, source='<cube>'):
     temp = NamedTemporaryFile(dir=out_path.parent, prefix='.yf4-', suffix='.tmp', delete=False)
     try:
         with temp:
-            temp.write(header)
-            temp.write(payload)
+            if temp.write(header) != len(header) or temp.write(payload) != len(payload):
+                raise OSError(f'Incomplete write to {out_path}')
         Path(temp.name).replace(out_path)
     finally:
         Path(temp.name).unlink(missing_ok=True)
