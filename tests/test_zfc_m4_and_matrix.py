@@ -520,7 +520,7 @@ class TestZfcM4AndMatrix(unittest.TestCase):
                 # Verify Nikon EG CRC-16/XMODEM residue is zero!
                 self.assertEqual(binascii.crc_hqx(out, 0), 0, f'Bad EG CRC-16 for {presets}')
                 # Verify reverse-restore check on the stock body portion!
-                chk = restore_check.check_resident(self.eg, out[:len(self.eg)], report)
+                chk = restore_check.check_resident(self.eg, out, report)
                 self.assertTrue(chk.ok, f'Direct EG restore_check failed for {presets}: {chk.problems}')
                 if 'focus-lock' in report['enabled_features']:
                     # Direct EG uses IMU-task loader for WL-FOCUS.CFG

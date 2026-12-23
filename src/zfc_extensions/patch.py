@@ -16,14 +16,15 @@ class Edit:
 def apply_patch(source, edits, append, *, expected_sha256, base, capacity, zero_ranges=()):
     source = bytes(source)
     append = bytes(append)
-    if sha256(source) != expected_sha256:
+    source_hash = sha256(source)
+    if source_hash != expected_sha256:
         raise ValueError('Source SHA-256 mismatch')
     if len(source) < 4 or binascii.crc_hqx(source, 0):
         raise ValueError('Source CRC mismatch')
     start = len(source) - 2
     if append and (start % 4 or len(append) % 4):
         raise ValueError('Appended code must be aligned to four bytes')
-    if start + len(append) > capacity:
+    if len(source) + len(append) > capacity:
         raise ValueError('Payload exceeds region capacity')
     ordered = sorted(edits, key=lambda e: e.offset)
     ordered_zeros = sorted(zero_ranges, key=lambda z: z[0])
@@ -46,12 +47,15 @@ def apply_patch(source, edits, append, *, expected_sha256, base, capacity, zero_
         if lo < end:
             raise ValueError('Edits overlap or cross the source payload boundary')
         end = hi
-    output = bytearray(source[:-2] + append)
+    output = bytearray(len(source) + len(append))
+    body = memoryview(output)[:-2]
+    body[:start] = memoryview(source)[:-2]
+    body[start:] = append
     for edit in ordered:
         output[edit.offset:edit.offset + len(edit.expected)] = edit.replacement
     for offset, size, _name in ordered_zeros:
         output[offset:offset + size] = bytes(size)
-    output += binascii.crc_hqx(output, 0).to_bytes(2, 'big')
+    output[-2:] = binascii.crc_hqx(body, 0).to_bytes(2, 'big')
     if binascii.crc_hqx(output, 0):
         raise ValueError('Output CRC mismatch')
 
@@ -69,7 +73,7 @@ def apply_patch(source, edits, append, *, expected_sha256, base, capacity, zero_
                 'expected_hex': e.expected.hex(), 'replacement_hex': e.replacement.hex(),
             })
     report = {
-        'source_sha256': sha256(source), 'sha256': sha256(output),
+        'source_sha256': source_hash, 'sha256': sha256(output),
         'size': len(output), 'crc_residue': 0,
         'append_address': hex(base + start), 'append_length': len(append),
         'offset_space': 'decoded_eg_module',
